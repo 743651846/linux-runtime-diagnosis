@@ -1,25 +1,25 @@
 // SPDX-License-Identifier: MIT
 /*
- * kdiagd.c —— kdiag 用户态守护进程
- * ================================
+ * kdiagd.c — kdiag user-space daemon
+ * ==================================
  *
- * 【本文件职责】
- * 这是整个 kdiag 系统的"大脑"：
- * 1. 从 JSON 配置文件加载告警规则
- * 2. 通过 Netlink 多播接收来自 kdiag.ko 的实时事件
- * 3. 用滑动窗口算法对事件进行规则匹配
- * 4. 当事件满足规则条件时生成 JSON 告警，写入日志文件
+ * This is the "brain" of the kdiag system:
+ * 1. Load alert rules from a JSON config file
+ * 2. Receive real-time events from kdiag.ko via Netlink multicast
+ * 3. Match events against rules using a sliding-window algorithm
+ * 4. Generate JSON alerts and write them to a log file when rules fire
  *
- * 【在整个系统中的位置】
- *   bpf_loader → kdiag.ko (多播) → kdiagd (规则匹配) → 告警日志
+ * Position in the overall system:
+ *   bpf_loader → kdiag.ko (multicast) → kdiagd (rule matching) → alert log
  *
- * 简化架构的关键设计：规则匹配不在内核做，而在用户态 kdiagd 做。
- * 好处：规则错了改配置文件即可，不需要重编译/重加载内核模块。
+ * Key architectural simplification: rule matching is NOT done in the kernel;
+ * it's done here in user-space.  Benefit: fixing a rule only requires editing
+ * a config file — no need to recompile or reload the kernel module.
  *
- * 【运行方式】
+ * Usage:
  *   ./kdiagd [config.json]
  *
- * 【配置文件格式】
+ * Config file format:
  *   {
  *     "log_path": "events.jsonl",
  *     "rules": [
@@ -49,68 +49,69 @@
 #include <unistd.h>
 #include "netlink_client.h"
 
-#define DEFAULT_CONFIG    "config/kdiagd.json"  /* 默认配置文件路径 */
-#define MAX_RULES         32                     /* 最大规则数 */
-#define MAX_THRESHOLD_COUNT 1024                 /* 滑动窗口最大容量 */
+#define DEFAULT_CONFIG    "config/kdiagd.json"  /* default config file path */
+#define MAX_RULES         32                     /* max rules */
+#define MAX_THRESHOLD_COUNT 1024                 /* max sliding-window capacity */
 
-/* ---- 规则结构体 ---- */
+/* ---- Rule struct ---- */
 /*
- * rule —— 一条告警规则
- * ====================
- * 每条规则定义一个"在时间窗口内，超过阈值的延迟事件数达到一定数量时触发告警"的条件。
+ * rule — one alert rule
+ * =====================
+ * Each rule defines: "when N events exceed a latency threshold within
+ * a time window, fire an alert."
  *
- * 滑动窗口用环形缓冲区实现：
- *   hits_ms[]: 存储最近 threshold_count 次命中的时间戳（毫秒）
- *   hit_pos:   下一次写入的位置（环形队列的写指针）
- *   hit_seen:  已记录的命中次数（初始增长到 threshold_count 后稳定）
+ * Sliding window uses a ring buffer:
+ *   hits_ms[]: stores timestamps (ms) of the last threshold_count hits
+ *   hit_pos:   next write position (ring buffer write pointer)
+ *   hit_seen:  number of hits recorded so far (grows to threshold_count, then stable)
  */
 struct rule {
-	char     name[64];                 /* 规则名称（用于告警日志） */
-	uint32_t kind;                     /* 匹配的事件类型（syscall/sched） */
-	uint32_t pid;                      /* 匹配的进程 PID（0=任意进程） */
-	uint64_t threshold_ns;             /* 延迟阈值（纳秒），低于此值不触发 */
-	uint32_t threshold_count;          /* 窗口内命中多少次才触发告警 */
-	uint32_t window_ms;                /* 滑动窗口大小（毫秒） */
-	uint64_t *hits_ms;                 /* 命中时间戳环形缓冲区 */
-	uint32_t hit_pos;                  /* 环形缓冲区写指针 */
-	uint32_t hit_seen;                 /* 已记录的命中次数 */
-	uint64_t alerts;                   /* 本条规则累计触发告警数 */
+	char     name[64];                 /* rule name (used in alert log) */
+	uint32_t kind;                     /* event kind to match (syscall/sched) */
+	uint32_t pid;                      /* process PID to match (0 = any) */
+	uint64_t threshold_ns;             /* latency threshold (ns); values below this are ignored */
+	uint32_t threshold_count;          /* how many hits in the window trigger an alert */
+	uint32_t window_ms;                /* sliding window size (ms) */
+	uint64_t *hits_ms;                 /* hit timestamp ring buffer */
+	uint32_t hit_pos;                  /* ring buffer write pointer */
+	uint32_t hit_seen;                 /* number of hits recorded */
+	uint64_t alerts;                   /* cumulative alert count for this rule */
 };
 
-/* ---- 守护进程配置 ---- */
+/* ---- Daemon config ---- */
 /*
- * daemon_config —— 从 JSON 配置文件解析出的完整配置
- * ===================================================
+ * daemon_config — complete config parsed from the JSON file
+ * =========================================================
  */
 struct daemon_config {
-	char      log_path[256];           /* 告警日志文件路径 */
-	struct    rule rules[MAX_RULES];   /* 规则数组 */
-	int       rule_count;              /* 实际加载的规则数 */
+	char      log_path[256];           /* alert log file path */
+	struct    rule rules[MAX_RULES];   /* rule array */
+	int       rule_count;              /* number of rules actually loaded */
 };
 
-/* ---- 守护进程运行统计 ---- */
+/* ---- Daemon run stats ---- */
 /*
- * daemon_stats —— 整个守护进程生命周期的汇总统计
- * ================================================
- * by_kind[] 按事件类型分别统计，索引是 kdiag_kind 枚举值。
- * lost_by_kind[] 跟踪各类型事件的 BPF 丢失数（取最大值，去重）。
+ * daemon_stats — lifetime summary stats for the daemon
+ * ====================================================
+ * by_kind[] is indexed by kdiag_kind enum values.
+ * lost_by_kind[] tracks max BPF lost count per event kind (deduplicated).
  */
 struct daemon_stats {
-	uint64_t events_seen;              /* 接收到的事件总数 */
-	uint64_t alerts;                   /* 触发的告警总数 */
-	uint64_t by_kind[3];               /* 按类型统计：by_kind[1]=syscall, by_kind[2]=sched */
-	uint64_t lost_by_kind[3];          /* 按类型统计的 BPF 丢失数 */
+	uint64_t events_seen;              /* total events received */
+	uint64_t alerts;                   /* total alerts fired */
+	uint64_t by_kind[3];               /* per-kind count: by_kind[1]=syscall, by_kind[2]=sched */
+	uint64_t lost_by_kind[3];          /* per-kind BPF lost count (max, deduplicated) */
 };
 
-/* 全局退出标志 */
+/* global quit flag */
 static volatile sig_atomic_t quit;
 
 /* ================================================================
- * 基础工具函数
+ * Basic utilities
  * ================================================================ */
 
 /*
- * on_signal —— 信号处理器
+ * on_signal — signal handler
  */
 static void on_signal(int sig)
 {
@@ -119,10 +120,11 @@ static void on_signal(int sig)
 }
 
 /*
- * now_mono_ms —— 获取单调时钟的当前毫秒数
- * 返回值: 单调递增的毫秒计数（不受系统时间调整影响）
+ * now_mono_ms — current monotonic clock in milliseconds
+ * Returns: monotonically increasing millisecond count (unaffected by system time adjustments)
  *
- * 用于滑动窗口定时。CLOCK_MONOTONIC 保证不会因为 NTP 校时而"倒流"。
+ * Used for sliding-window timing.  CLOCK_MONOTONIC guarantees no
+ * "rewind" from NTP corrections.
  */
 static uint64_t now_mono_ms(void)
 {
@@ -133,10 +135,11 @@ static uint64_t now_mono_ms(void)
 }
 
 /*
- * now_epoch_ms —— 获取 Unix 纪元毫秒时间戳
- * 返回值: 自 1970-01-01 以来的毫秒数
+ * now_epoch_ms — current Unix epoch time in milliseconds
+ * Returns: milliseconds since 1970-01-01
  *
- * 用于告警日志中的可读时间。CLOCK_REALTIME 受系统时间调整影响。
+ * Used for human-readable timestamps in alert logs.  CLOCK_REALTIME
+ * may be affected by system time adjustments.
  */
 static uint64_t now_epoch_ms(void)
 {
@@ -147,17 +150,17 @@ static uint64_t now_epoch_ms(void)
 }
 
 /* ================================================================
- * JSON 配置文件解析
+ * JSON config file parsing
  * ================================================================
  *
- * 使用简易的字符串解析，不依赖第三方 JSON 库。
- * 支持的格式有限但足够用于 kdiagd 配置文件。
+ * Uses simple string parsing — no third-party JSON library.
+ * The supported format is limited but sufficient for kdiagd configs.
  */
 
 /*
- * read_text_file —— 读取文件全部内容到内存
- * @path: 文件路径
- * 返回值: 动态分配的 null 结尾字符串（调用方负责 free），失败返回 NULL
+ * read_text_file — read entire file contents into memory
+ * @path: file path
+ * Returns: dynamically allocated null-terminated string (caller frees), NULL on failure
  */
 static char *read_text_file(const char *path)
 {
@@ -196,13 +199,13 @@ static char *read_text_file(const char *path)
 }
 
 /*
- * json_value_pos —— 在 JSON 字符串中定位某个 key 的值起始位置
- * @json: JSON 字符串
- * @key:  要查找的键名
- * 返回值: 值字符串的起始指针，失败返回 NULL
+ * json_value_pos — locate the start of a key's value in a JSON string
+ * @json: JSON string
+ * @key:  key name to find
+ * Returns: pointer to start of value string, NULL on failure
  *
- * 简易实现：查找 "\"key\"" 然后跳过冒号和空白。
- * 不支持嵌套对象和数组中的深度搜索。
+ * Simple implementation: find "\"key\"" then skip colon and whitespace.
+ * Does NOT support deep search in nested objects or arrays.
  */
 static const char *json_value_pos(const char *json, const char *key)
 {
@@ -225,14 +228,14 @@ static const char *json_value_pos(const char *json, const char *key)
 }
 
 /*
- * json_get_string —— 解析 JSON 字符串值
- * @json:    JSON 字符串
- * @key:     键名
- * @out:     输出缓冲区
- * @out_len: 输出缓冲区大小
- * 返回值: 0=成功, -1=失败
+ * json_get_string — parse a JSON string value
+ * @json:    JSON string
+ * @key:     key name
+ * @out:     output buffer
+ * @out_len: output buffer size
+ * Returns: 0 on success, -1 on failure
  *
- * 只支持双引号包裹的简单字符串，会处理 \\ 转义。
+ * Only supports simple double-quoted strings; handles \\ escapes.
  */
 static int json_get_string(const char *json, const char *key,
                            char *out, size_t out_len)
@@ -254,11 +257,11 @@ static int json_get_string(const char *json, const char *key,
 }
 
 /*
- * json_get_u64 —— 解析 JSON 无符号整数值
- * @json: JSON 字符串
- * @key:  键名
- * @out:  输出参数
- * 返回值: 0=成功, -1=失败
+ * json_get_u64 — parse a JSON unsigned integer value
+ * @json: JSON string
+ * @key:  key name
+ * @out:  output
+ * Returns: 0 on success, -1 on failure
  */
 static int json_get_u64(const char *json, const char *key, uint64_t *out)
 {
@@ -279,12 +282,12 @@ static int json_get_u64(const char *json, const char *key, uint64_t *out)
 }
 
 /*
- * parse_kind_field —— 解析规则中的 "kind" 字段
- * @obj:  规则 JSON 对象
- * @kind: 输出参数
- * 返回值: 0=成功, <0=失败
+ * parse_kind_field — parse the "kind" field in a rule
+ * @obj:  rule JSON object
+ * @kind: output
+ * Returns: 0 on success, <0 on failure
  *
- * kind 字段可能是字符串（"syscall"/"sched"）或数字（1/2）。
+ * The kind field may be a string ("syscall"/"sched") or a number (1/2).
  */
 static int parse_kind_field(const char *obj, uint32_t *kind)
 {
@@ -305,12 +308,12 @@ static int parse_kind_field(const char *obj, uint32_t *kind)
 }
 
 /* ================================================================
- * 配置生命周期管理
+ * Config lifecycle management
  * ================================================================ */
 
 /*
- * free_config —— 释放配置中动态分配的内存
- * @cfg: 配置结构体
+ * free_config — free dynamically allocated memory in config
+ * @cfg: config struct
  */
 static void free_config(struct daemon_config *cfg)
 {
@@ -321,25 +324,25 @@ static void free_config(struct daemon_config *cfg)
 }
 
 /*
- * load_config —— 从 JSON 文件加载配置
- * @path: 配置文件路径
- * @cfg:  输出参数
- * 返回值: 0=成功, <0=错误码
+ * load_config — load config from a JSON file
+ * @path: config file path
+ * @cfg:  output
+ * Returns: 0 on success, <0 on error
  *
- * 【解析流程】
- * 1. 读取整个 JSON 文件
- * 2. 提取 log_path
- * 3. 找到 "rules" 数组
- * 4. 逐个解析规则对象（{ name, kind, pid, threshold_ns, threshold_count, window_ms }）
- * 5. 为每条规则分配滑动窗口环形缓冲区
- * 6. 验证至少有一条规则
+ * Parse flow:
+ * 1. Read entire JSON file
+ * 2. Extract log_path
+ * 3. Locate the "rules" array
+ * 4. Parse each rule object ({ name, kind, pid, threshold_ns, threshold_count, window_ms })
+ * 5. Allocate sliding-window ring buffer for each rule
+ * 6. Verify at least one rule exists
  */
 static int load_config(const char *path, struct daemon_config *cfg)
 {
 	char *json = read_text_file(path);
 	const char *rules, *arr, *end, *p;
 
-	/* ① 设置默认值 */
+	/* ① Set defaults */
 	memset(cfg, 0, sizeof(*cfg));
 	snprintf(cfg->log_path, sizeof(cfg->log_path), "kdiag-events.jsonl");
 
@@ -348,10 +351,10 @@ static int load_config(const char *path, struct daemon_config *cfg)
 		return -ENOENT;
 	}
 
-	/* ② 提取 log_path */
+	/* ② Extract log_path */
 	json_get_string(json, "log_path", cfg->log_path, sizeof(cfg->log_path));
 
-	/* ③ 定位 rules 数组 */
+	/* ③ Locate rules array */
 	rules = strstr(json, "\"rules\"");
 	arr   = rules ? strchr(rules, '[') : NULL;
 	end   = arr ? strchr(arr, ']') : NULL;
@@ -361,7 +364,7 @@ static int load_config(const char *path, struct daemon_config *cfg)
 		return -EINVAL;
 	}
 
-	/* ④ 逐个解析规则对象 */
+	/* ④ Parse each rule object */
 	p = arr;
 	while ((p = strchr(p, '{')) && p < end) {
 		const char *q = strchr(p, '}');
@@ -378,7 +381,7 @@ static int load_config(const char *path, struct daemon_config *cfg)
 			return -ENOSPC;
 		}
 
-		/* 提取单个规则对象的 JSON 子串 */
+		/* extract single rule object as a JSON substring */
 		len = (size_t)(q - p + 1);
 		obj = calloc(1, len + 1);
 		if (!obj) {
@@ -389,11 +392,11 @@ static int load_config(const char *path, struct daemon_config *cfg)
 
 		r = &cfg->rules[cfg->rule_count];
 
-		/* 解析规则名称（可选，默认 "rule-N"） */
+		/* rule name (optional, default "rule-N") */
 		snprintf(r->name, sizeof(r->name), "rule-%d", cfg->rule_count + 1);
 		json_get_string(obj, "name", r->name, sizeof(r->name));
 
-		/* 解析必填字段：kind + threshold_ns */
+		/* required fields: kind + threshold_ns */
 		if (parse_kind_field(obj, &r->kind) != 0 ||
 		    json_get_u64(obj, "threshold_ns", &r->threshold_ns) != 0) {
 			fprintf(stderr, "invalid rule near: %s\n", obj);
@@ -402,12 +405,12 @@ static int load_config(const char *path, struct daemon_config *cfg)
 			return -EINVAL;
 		}
 
-		/* 解析可选字段：pid（默认 0 = 匹配所有进程） */
+		/* optional: pid (default 0 = match all processes) */
 		r->pid = 0;
 		if (json_get_u64(obj, "pid", &tmp) == 0)
 			r->pid = (uint32_t)tmp;
 
-		/* 解析可选字段：threshold_count（默认 1 = 单次命中即告警） */
+		/* optional: threshold_count (default 1 = single hit triggers alert) */
 		r->threshold_count = 1;
 		if (json_get_u64(obj, "threshold_count", &tmp) == 0)
 			r->threshold_count = (uint32_t)tmp;
@@ -420,14 +423,14 @@ static int load_config(const char *path, struct daemon_config *cfg)
 			return -EINVAL;
 		}
 
-		/* 解析可选字段：window_ms（默认 1000ms） */
+		/* optional: window_ms (default 1000 ms) */
 		r->window_ms = 1000;
 		if (json_get_u64(obj, "window_ms", &tmp) == 0)
 			r->window_ms = (uint32_t)tmp;
 		if (r->window_ms == 0)
 			r->window_ms = 1000;
 
-		/* ⑤ 分配滑动窗口环形缓冲区 */
+		/* ⑤ Allocate sliding-window ring buffer */
 		r->hits_ms = calloc(r->threshold_count, sizeof(*r->hits_ms));
 		if (!r->hits_ms) {
 			free(obj);
@@ -442,7 +445,7 @@ static int load_config(const char *path, struct daemon_config *cfg)
 
 	free(json);
 
-	/* ⑥ 验证至少有一条规则 */
+	/* ⑥ Verify at least one rule */
 	if (!cfg->rule_count) {
 		fprintf(stderr, "config has no rules\n");
 		return -EINVAL;
@@ -452,15 +455,15 @@ static int load_config(const char *path, struct daemon_config *cfg)
 }
 
 /* ================================================================
- * JSON 输出工具
+ * JSON output helpers
  * ================================================================ */
 
 /*
- * json_string —— 安全地输出一个 JSON 转义后的字符串
- * @out: 输出流
- * @s:   原始字符串
+ * json_string — safely output a JSON-escaped string
+ * @out: output stream
+ * @s:   raw string
  *
- * 处理双引号、反斜杠、换行等特殊字符的转义。
+ * Handles escaping of double quotes, backslashes, newlines, etc.
  */
 static void json_string(FILE *out, const char *s)
 {
@@ -485,17 +488,17 @@ static void json_string(FILE *out, const char *s)
 }
 
 /* ================================================================
- * 滑动窗口规则匹配引擎
+ * Sliding-window rule matching engine
  * ================================================================ */
 
 /*
- * rule_window_hits —— 统计滑动窗口内有多少次命中
- * @r:      规则
- * @now_ms: 当前时间（毫秒）
- * 返回值: 窗口内命中次数
+ * rule_window_hits — count how many hits fall within the sliding window
+ * @r:      rule
+ * @now_ms: current time (ms)
+ * Returns: number of hits within the window
  *
- * 遍历环形缓冲区中所有已记录的时间戳，
- * 如果 now_ms - timestamp <= window_ms，说明这次命中在时间窗口内。
+ * Iterates the ring buffer; a hit is in-window if
+ * now_ms - timestamp <= window_ms.
  */
 static uint32_t rule_window_hits(struct rule *r, uint64_t now_ms)
 {
@@ -512,61 +515,61 @@ static uint32_t rule_window_hits(struct rule *r, uint64_t now_ms)
 }
 
 /*
- * rule_observe —— 将一条事件输入规则匹配引擎
- * @r:           规则
- * @event:       接收到的事件
- * @now_ms:      当前单调时间（毫秒）
- * @window_hits: 输出参数，返回窗口内命中次数
- * 返回值: 1=触发告警, 0=未触发
+ * rule_observe — feed one event into the rule matching engine
+ * @r:           rule
+ * @event:       received event
+ * @now_ms:      current monotonic time (ms)
+ * @window_hits: output, receives the number of hits in the window
+ * Returns: 1 = alert fired, 0 = no alert
  *
- * 【匹配流程】
- * 1. 检查 kind 是否匹配（不同的事件类型直接跳过）
- * 2. 检查 pid 是否匹配（pid=0 表示匹配任意进程）
- * 3. 检查 value_ns 是否达到阈值（不够大直接跳过）
- * 4. 记录本次命中时间戳到环形缓冲区
- * 5. 统计窗口内命中次数
- * 6. 如果达到 threshold_count，触发告警
+ * Matching flow:
+ * 1. Check kind match (different event types skip immediately)
+ * 2. Check pid match (pid=0 means match any process)
+ * 3. Check value_ns reaches threshold (too small → skip)
+ * 4. Record this hit's timestamp in the ring buffer
+ * 5. Count hits within the window
+ * 6. If threshold_count reached, fire alert
  */
 static int rule_observe(struct rule *r, const struct kdiag_user_event *event,
                         uint64_t now_ms, uint32_t *window_hits)
 {
-	/* ① 事件类型过滤 */
+	/* ① Event kind filter */
 	if (r->kind != event->kind)
 		return 0;
 
-	/* ② 进程 PID 过滤（0 = 任意进程） */
+	/* ② Process PID filter (0 = any process) */
 	if (r->pid && r->pid != event->pid)
 		return 0;
 
-	/* ③ 延迟阈值过滤 */
+	/* ③ Latency threshold filter */
 	if (event->value_ns < r->threshold_ns)
 		return 0;
 
-	/* ④ 记录本次命中（环形缓冲区写入） */
+	/* ④ Record this hit (ring buffer write) */
 	r->hits_ms[r->hit_pos] = now_ms;
 	r->hit_pos = (r->hit_pos + 1) % r->threshold_count;
 	if (r->hit_seen < r->threshold_count)
 		r->hit_seen++;
 
-	/* ⑤ 统计窗口内命中数 */
+	/* ⑤ Count in-window hits */
 	*window_hits = rule_window_hits(r, now_ms);
 
-	/* ⑥ 判断是否触发告警 */
+	/* ⑥ Determine if alert fires */
 	return *window_hits >= r->threshold_count;
 }
 
 /* ================================================================
- * 日志输出
+ * Log output
  * ================================================================ */
 
 /*
- * write_alert —— 将告警以 JSON 格式写入日志文件
- * @log:         日志文件句柄
- * @r:           触发的规则
- * @event:       触发的事件
- * @window_hits: 窗口内命中次数
+ * write_alert — write an alert as JSON to the log file
+ * @log:         log file handle
+ * @r:           rule that fired
+ * @event:       triggering event
+ * @window_hits: number of hits in the window
  *
- * 每次写入后 fflush 确保日志不丢失（即使进程被 kill）。
+ * fflush after each write ensures alerts are not lost (even if killed).
  */
 static void write_alert(FILE *log, const struct rule *r,
                         const struct kdiag_user_event *event,
@@ -590,9 +593,9 @@ static void write_alert(FILE *log, const struct rule *r,
 }
 
 /*
- * write_summary —— 退出时写入汇总统计
- * @log:   日志文件句柄
- * @stats: 统计信息
+ * write_summary — write summary stats on exit
+ * @log:   log file handle
+ * @stats: stats info
  */
 static void write_summary(FILE *log, const struct daemon_stats *stats)
 {
@@ -614,8 +617,8 @@ static void write_summary(FILE *log, const struct daemon_stats *stats)
 }
 
 /*
- * print_rules —— 启动时打印所有已加载的规则
- * @cfg: 配置
+ * print_rules — print all loaded rules at startup
+ * @cfg: config
  */
 static void print_rules(const struct daemon_config *cfg)
 {
@@ -631,26 +634,26 @@ static void print_rules(const struct daemon_config *cfg)
 }
 
 /* ================================================================
- * 主函数
+ * main
  * ================================================================ */
 
 /*
- * main —— 守护进程入口
- * =====================
+ * main — daemon entry point
+ * =========================
  *
- * 【执行流程】
- * 1. 注册信号处理（SIGINT/SIGTERM 优雅退出）
- * 2. load_config() —— 从 JSON 文件加载告警规则
- * 3. 打开告警日志文件
- * 4. kdiag_client_open() —— 建立与 kdiag.ko 的连接
- * 5. kdiag_client_join_events() —— 加入多播组，开始接收事件
- * 6. 设置 recv 超时（1 秒），使主循环能定期检查 quit 标志
- * 7. 主循环：
- *    a) kdiag_recv_event() 接收事件
- *    b) 更新统计计数器
- *    c) 遍历所有规则，用 rule_observe() 匹配
- *    d) 匹配成功 → write_alert()
- * 8. 退出时写汇总日志，清理资源
+ * Flow:
+ * 1. Register signal handlers (SIGINT/SIGTERM for graceful shutdown)
+ * 2. load_config() — load alert rules from JSON file
+ * 3. Open alert log file
+ * 4. kdiag_client_open() — establish connection to kdiag.ko
+ * 5. kdiag_client_join_events() — join multicast group, start receiving events
+ * 6. Set recv timeout (1 second) so the main loop can periodically check quit
+ * 7. Main loop:
+ *    a) kdiag_recv_event() receive event
+ *    b) Update stats counters
+ *    c) Iterate all rules, match via rule_observe()
+ *    d) On match → write_alert()
+ * 8. On exit, write summary log and clean up resources
  */
 int main(int argc, char **argv)
 {
@@ -662,18 +665,18 @@ int main(int argc, char **argv)
 	FILE *log;
 	int ret;
 
-	/* ① 注册信号处理 */
+	/* ① Register signal handlers */
 	signal(SIGINT, on_signal);
 	signal(SIGTERM, on_signal);
 
-	/* ② 加载配置 */
+	/* ② Load config */
 	ret = load_config(config_path, &cfg);
 	if (ret) {
 		free_config(&cfg);
 		return 1;
 	}
 
-	/* ③ 打开告警日志 */
+	/* ③ Open alert log */
 	log = fopen(cfg.log_path, "a");
 	if (!log) {
 		fprintf(stderr, "cannot open log: %s\n", cfg.log_path);
@@ -681,7 +684,7 @@ int main(int argc, char **argv)
 		return 1;
 	}
 
-	/* ④ 打开 Netlink 连接 */
+	/* ④ Open Netlink connection */
 	ret = kdiag_client_open(&client);
 	if (ret) {
 		fprintf(stderr, "open kdiag failed: %d (is kdiag.ko loaded?)\n", ret);
@@ -690,7 +693,7 @@ int main(int argc, char **argv)
 		return 1;
 	}
 
-	/* ⑤ 加入多播组，订阅实时事件流 */
+	/* ⑤ Join multicast group, subscribe to real-time event stream */
 	ret = kdiag_client_join_events(&client);
 	if (ret) {
 		fprintf(stderr, "join multicast group failed: %d\n", ret);
@@ -700,48 +703,48 @@ int main(int argc, char **argv)
 		return 1;
 	}
 
-	/* ⑥ 设置 recv 超时为 1 秒（主循环需要定期检查 quit 标志） */
+	/* ⑥ Set recv timeout to 1 second (main loop must periodically check quit flag) */
 	setsockopt(client.fd, SOL_SOCKET, SO_RCVTIMEO, &timeout, sizeof(timeout));
 
 	print_rules(&cfg);
 	printf("listening for kdiag events; press Ctrl-C to stop\n");
 
-	/* ⑦ 主循环：接收事件 → 规则匹配 → 告警 */
+	/* ⑦ Main loop: receive events → rule matching → alerts */
 	while (!quit) {
 		struct kdiag_user_event event;
 
 		ret = kdiag_recv_event(&client, &event);
 
-		/* 超时或中断：不是错误，继续下一轮（趁机检查 quit 标志） */
+		/* timeout or interrupt: not an error, just check quit flag next round */
 		if (ret == -EAGAIN || ret == -EWOULDBLOCK || ret == -EINTR)
 			continue;
 		if (ret < 0) {
 			fprintf(stderr, "receive event failed: %d\n", ret);
 			break;
 		}
-		if (ret == 0)  /* 无有效事件 */
+		if (ret == 0)  /* no valid event */
 			continue;
 
-		/* 全局统计 */
+		/* global stats */
 		stats.events_seen++;
 		if (event.kind <= KDIAG_KIND_SCHED)
 			stats.by_kind[event.kind]++;
 
-		/* 跟踪 BPF 端丢失计数（取最大值） */
+		/* track BPF-side lost count (take max, deduplicated) */
 		if (event.kind <= KDIAG_KIND_SCHED &&
 		    event.lost > stats.lost_by_kind[event.kind])
 			stats.lost_by_kind[event.kind] = event.lost;
 
-		/* 遍历所有规则，逐个匹配 */
+		/* iterate all rules, match each */
 		for (int i = 0; i < cfg.rule_count; i++) {
 			uint32_t window_hits = 0;
 
-			/* 规则匹配不通过直接跳过 */
+			/* skip if rule doesn't match */
 			if (!rule_observe(&cfg.rules[i], &event, now_mono_ms(),
 			                  &window_hits))
 				continue;
 
-			/* 触发告警！ */
+			/* alert fired! */
 			cfg.rules[i].alerts++;
 			stats.alerts++;
 			write_alert(log, &cfg.rules[i], &event, window_hits);
@@ -751,7 +754,7 @@ int main(int argc, char **argv)
 		}
 	}
 
-	/* ⑧ 退出：写汇总，清理 */
+	/* ⑧ Exit: write summary, clean up */
 	write_summary(log, &stats);
 	printf("stopped: events=%llu alerts=%llu\n",
 	       (unsigned long long)stats.events_seen,

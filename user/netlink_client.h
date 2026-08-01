@@ -2,144 +2,147 @@
 #ifndef NETLINK_CLIENT_H
 #define NETLINK_CLIENT_H
 /*
- * netlink_client.h —— Netlink 客户端库头文件
- * ==========================================
+ * netlink_client.h — Netlink client library header
+ * ================================================
  *
- * 【用途】
- * 提供 Netlink 通信的客户端封装，供 kdiagctl、kdiagd、bpf_loader 共用。
+ * Provides a client wrapper for Netlink communication, shared by
+ * kdiagctl, kdiagd, and bpf_loader.
  *
- * 【设计思路】
- * 三个用户态程序（kdiagctl、kdiagd、bpf_loader）都需要跟 kdiag.ko 通信，
- * 所以把 socket 创建、family 解析、消息收发等公共逻辑抽到这个库中。
+ * All three user-space programs need to talk to kdiag.ko, so the
+ * common logic (socket create, family resolve, message send/recv)
+ * is extracted into this library.
  */
 
 #include <stdint.h>
 #include "kdiag_uapi.h"
 
-/* ---- kdiag_client —— 客户端连接句柄 ---- */
+/* ---- kdiag_client — connection handle ---- */
 /*
- * 保存一次 Netlink 连接的所有上下文信息：
- *   fd:              Netlink socket 的文件描述符（"门"）
- *   family_id:       "kdiag" 协议族的数字 ID（用户态查到的"分机号"）
- *   events_mcast_id: "events" 多播组的数字 ID（用于加入多播组）
- *   seq:             消息序列号（每次发送递增，用于匹配请求与回复）
+ * Holds all context for a Netlink connection:
+ *   fd:              Netlink socket file descriptor
+ *   family_id:       numeric ID of the "kdiag" family
+ *   events_mcast_id: numeric ID of the "events" multicast group
+ *   seq:             message sequence number (incremented per send, for matching replies)
  */
 struct kdiag_client {
-	int      fd;               /* Netlink socket 文件描述符 */
-	int      family_id;        /* "kdiag" 协议族 ID */
-	int      events_mcast_id;  /* "events" 多播组 ID */
-	uint32_t seq;              /* 消息序列号 */
+	int      fd;               /* Netlink socket FD */
+	int      family_id;        /* "kdiag" family ID */
+	int      events_mcast_id;  /* "events" multicast group ID */
+	uint32_t seq;              /* message sequence number */
 };
 
-/* ---- kdiag_user_event —— 用户态事件结构体 ---- */
+/* ---- kdiag_user_event — user-space event struct ---- */
 /*
- * 与内核 struct kdiag_event 对应，但使用标准 C 类型。
- * bpf_loader 采集到事件后填充此结构，再通过 kdiag_event_report() 上报。
+ * Mirrors the kernel's struct kdiag_event, using standard C types.
+ * bpf_loader fills this struct after collecting an event, then
+ * reports it via kdiag_event_report().
  */
 struct kdiag_user_event {
-	uint32_t pid;                     /* 进程 PID */
-	uint32_t kind;                    /* 事件类型（KDIAG_KIND_SYSCALL 或 KDIAG_KIND_SCHED） */
-	uint64_t value_ns;                /* 延迟值（纳秒） */
-	uint64_t lost;                    /* BPF 端累计丢失事件数 */
-	char     comm[KDIAG_COMM_LEN];   /* 进程名 */
-	char     message[KDIAG_MSG_LEN]; /* 附加描述信息 */
+	uint32_t pid;                     /* process PID */
+	uint32_t kind;                    /* event kind (KDIAG_KIND_SYSCALL or _SCHED) */
+	uint64_t value_ns;                /* latency value (ns) */
+	uint64_t lost;                    /* cumulative BPF lost-event count */
+	char     comm[KDIAG_COMM_LEN];   /* process name */
+	char     message[KDIAG_MSG_LEN]; /* extra description */
 };
 
-/* ---- 客户端生命周期 ---- */
+/* ---- Client lifecycle ---- */
 
 /*
- * kdiag_client_open —— 打开与 kdiag.ko 的 Netlink 连接
- * @c: 客户端句柄（输出参数，会被清零后初始化）
- * 返回值: 0=成功, <0=错误码
+ * kdiag_client_open — open a Netlink connection to kdiag.ko
+ * @c: client handle (output, zeroed and initialised)
+ * Returns: 0 on success, <0 on error
  *
- * 内部做了三件事：
- * 1. socket(AF_NETLINK, SOCK_RAW, NETLINK_GENERIC) —— 创建通向内核的门
- * 2. bind() —— 给门贴上门牌号
- * 3. resolve_family_info("kdiag") —— 查"kdiag"的数字 ID
+ * Internally does three things:
+ * 1. socket(AF_NETLINK, SOCK_RAW, NETLINK_GENERIC) — create the door to the kernel
+ * 2. bind() — attach a local address
+ * 3. resolve_family_info("kdiag") — look up the numeric ID of "kdiag"
  */
 int kdiag_client_open(struct kdiag_client *c);
 
 /*
- * kdiag_client_close —— 关闭 Netlink 连接
- * @c: 客户端句柄
+ * kdiag_client_close — close a Netlink connection
+ * @c: client handle
  *
- * 关闭 socket 并重置 fd 为 -1。可以安全地多次调用。
+ * Closes the socket and resets fd to -1. Safe to call multiple times.
  */
 void kdiag_client_close(struct kdiag_client *c);
 
-/* ---- 事件收发 ---- */
+/* ---- Event send / receive ---- */
 
 /*
- * kdiag_client_join_events —— 加入 "events" 多播组
- * @c: 客户端句柄（必须先调 kdiag_client_open）
- * 返回值: 0=成功, <0=错误码
+ * kdiag_client_join_events — join the "events" multicast group
+ * @c: client handle (must have called kdiag_client_open first)
+ * Returns: 0 on success, <0 on error
  *
- * 调用后，recv() 就能收到 kdiag.ko 多播的事件消息。
- * kdiagd 用这个来订阅实时事件流。
+ * After this call, recv() will receive events multicast by kdiag.ko.
+ * kdiagd uses this to subscribe to the real-time event stream.
  */
 int kdiag_client_join_events(struct kdiag_client *c);
 
 /*
- * kdiag_event_report —— 向内核上报一条事件
- * @c:       客户端句柄
- * @event:   要上报的事件数据
- * @wait_ack: 是否等待内核 ACK（1=等待, 0=不等待）
- * 返回值: 0=成功, <0=错误码
+ * kdiag_event_report — report an event to the kernel
+ * @c:        client handle
+ * @event:    event data to report
+ * @wait_ack: whether to wait for kernel ACK (1=wait, 0=fire-and-forget)
+ * Returns: 0 on success, <0 on error
  *
- * bpf_loader 从 ring buffer 读到事件后调用此函数上报。
- * wait_ack=0 时只发送不等回复（高性能模式），wait_ack=1 会阻塞等 ACK。
+ * bpf_loader calls this after reading an event from the ring buffer.
+ * wait_ack=0 is the high-performance mode — send and return immediately.
+ * wait_ack=1 blocks until the kernel ACKs (used by kdiagctl emit-test).
  */
 int kdiag_event_report(struct kdiag_client *c,
                        const struct kdiag_user_event *event,
                        int wait_ack);
 
 /*
- * kdiag_recv_event —— 接收一条多播事件
- * @c:     客户端句柄（必须先加入多播组）
- * @event: 输出参数，接收解析后的事件数据
- * 返回值: >0=成功解析, 0=无有效事件, <0=错误码
+ * kdiag_recv_event — receive a multicast event
+ * @c:     client handle (must have joined the multicast group)
+ * @event: output, receives the parsed event data
+ * Returns: >0 = successfully parsed, 0 = no valid event, <0 = error
  *
- * 阻塞等待直到收到一条事件或超时。kdiagd 用这个来接收实时事件流。
+ * Blocks until an event arrives or timeout.  kdiagd uses this to
+ * receive the real-time event stream.
  */
 int kdiag_recv_event(struct kdiag_client *c, struct kdiag_user_event *event);
 
-/* ---- CLI 命令 ---- */
+/* ---- CLI commands ---- */
 
 /*
- * kdiag_stat_get_cli —— 执行 "stat" 命令（查询桥接计数器）
- * @c: 客户端句柄
- * 返回值: 0=成功, <0=错误码
+ * kdiag_stat_get_cli — execute the "stat" command (query bridge counters)
+ * @c: client handle
+ * Returns: 0 on success, <0 on error
  *
- * 发送 KDIAG_CMD_STAT_GET，等待回复，打印 event_count 和 drop_count。
+ * Sends KDIAG_CMD_STAT_GET, waits for reply, prints event_count and drop_count.
  */
 int kdiag_stat_get_cli(struct kdiag_client *c);
 
 /*
- * kdiag_emit_test_cli —— 执行 "emit-test" 命令（发送一条测试事件）
- * @c:     客户端句柄
- * @event: 要发送的测试事件
- * 返回值: 0=成功, <0=错误码
+ * kdiag_emit_test_cli — execute the "emit-test" command (send a test event)
+ * @c:     client handle
+ * @event: test event to send
+ * Returns: 0 on success, <0 on error
  *
- * 发送 KDIAG_CMD_EVENT_REPORT 并等待 ACK。
- * 用于测试 bpf_loader → kdiag.ko → kdiagd 链路是否通畅。
+ * Sends KDIAG_CMD_EVENT_REPORT and waits for ACK.
+ * Used to test the bpf_loader → kdiag.ko → kdiagd path.
  */
 int kdiag_emit_test_cli(struct kdiag_client *c,
                         const struct kdiag_user_event *event);
 
-/* ---- 工具函数 ---- */
+/* ---- Utility functions ---- */
 
 /*
- * kdiag_kind_name —— 将事件类型枚举值转为可读字符串
- * @kind: KDIAG_KIND_SYSCALL 或 KDIAG_KIND_SCHED
- * 返回值: "syscall" / "sched" / "unknown"
+ * kdiag_kind_name — convert event kind enum to human-readable string
+ * @kind: KDIAG_KIND_SYSCALL or KDIAG_KIND_SCHED
+ * Returns: "syscall" / "sched" / "unknown"
  */
 const char *kdiag_kind_name(uint32_t kind);
 
 /*
- * kdiag_parse_kind —— 将字符串或数字解析为事件类型枚举值
- * @text: 输入，"syscall"、"sched" 或 "1"、"2"
- * @kind: 输出参数，接收解析后的枚举值
- * 返回值: 0=成功, <0=解析失败
+ * kdiag_parse_kind — parse a string or number to an event kind enum
+ * @text: input, "syscall", "sched", "1", or "2"
+ * @kind: output, receives the parsed enum value
+ * Returns: 0 on success, <0 on parse failure
  */
 int kdiag_parse_kind(const char *text, uint32_t *kind);
 

@@ -1,32 +1,32 @@
 // SPDX-License-Identifier: MIT
 /*
- * bpf_loader.c —— BPF 事件采集器
- * ==============================
+ * bpf_loader.c — BPF event collector
+ * ==================================
  *
- * 【本文件职责】
- * 加载并运行 BPF 程序（调度延迟 + 系统调用延迟采集），
- * 从 BPF ring buffer 读取采集到的事件，通过 Netlink 上报给 kdiag.ko 内核模块。
+ * Loads and runs BPF programs (scheduler latency + syscall latency collectors),
+ * reads collected events from BPF ring buffers, and reports them to kdiag.ko
+ * via Netlink.
  *
- * 【在整个系统中的位置】
- *   BPF 探针 (内核态)
- *     │ tracepoint 触发
+ * Position in the overall system:
+ *   BPF probes (kernel)
+ *     │ triggered by tracepoints
  *     ▼
- *   ring buffer  ←── bpf_loader 轮询读取
+ *   ring buffer  ←── bpf_loader polls
  *     │
  *     ▼
- *   report_sched / report_syscall  ←── 格式转换
+ *   report_sched / report_syscall  ←── format conversion
  *     │
  *     ▼
- *   kdiag_event_report()  ←── Netlink 上报
+ *   kdiag_event_report()  ←── Netlink report
  *     │
  *     ▼
- *   kdiag.ko → kdiagd (多播) → 规则匹配 → 告警
+ *   kdiag.ko → kdiagd (multicast) → rule matching → alerts
  *
- * 【BPF 程序文件】
- *   - bpf/sched_latency.bpf.o：挂载在 sched_wakeup / sched_switch tracepoint
- *   - bpf/syscall_latency.bpf.o：挂载在 sys_enter / sys_exit tracepoint
+ * BPF program files:
+ *   - bpf/sched_latency.bpf.o: attached to sched_wakeup / sched_switch tracepoints
+ *   - bpf/syscall_latency.bpf.o: attached to sys_enter / sys_exit tracepoints
  *
- * 【运行方式】
+ * Usage:
  *   sudo ./bpf_loader [bpf_dir]
  */
 
@@ -42,51 +42,51 @@
 #include "kdiag_uapi.h"
 #include "netlink_client.h"
 
-#define PROG_DIR  "../bpf"   /* BPF .o 文件默认搜索目录 */
-#define MAX_LINKS 4          /* 每个 BPF 程序最多挂载的 tracepoint 数 */
+#define PROG_DIR  "../bpf"   /* default BPF .o file search directory */
+#define MAX_LINKS 4          /* max tracepoints per BPF program */
 
-/* 全局退出标志，由 SIGINT/SIGTERM 设置，主循环检测 */
+/* global quit flag, set by SIGINT/SIGTERM, checked by the main loop */
 static volatile sig_atomic_t quit;
 
-/* ring buffer 回调函数类型，libbpf 的 ring_buffer__new 需要 */
+/* ring buffer callback type for libbpf's ring_buffer__new */
 typedef int (*ringbuf_cb)(void *, void *, size_t);
 
 /*
- * event_ctx —— 每个 BPF 程序的运行时上下文
+ * event_ctx — per-BPF-program runtime context
  * ==========================================
- * 跟踪一个 BPF 程序的发送统计，关联到 kdiag netlink 客户端。
+ * Tracks send statistics for one BPF program, linked to the kdiag Netlink client.
  */
 struct event_ctx {
-	struct kdiag_client *client;   /* 指向 Netlink 客户端（共享） */
-	int   stats_fd;                /* BPF stats map 的文件描述符（查询丢失计数） */
-	const char *name;              /* 事件类型名（"sched"/"syscall"），用于日志 */
-	uint32_t kind;                 /* 事件类型枚举值 */
-	uint64_t sent;                 /* 已成功发送的事件计数 */
-	uint64_t failed;               /* 发送失败的事件计数 */
-	uint64_t last_lost;            /* 上次查询到的 BPF 丢失计数（用于去重） */
+	struct kdiag_client *client;   /* shared Netlink client pointer */
+	int   stats_fd;                /* BPF stats map FD (for querying lost count) */
+	const char *name;              /* event type name ("sched"/"syscall") for logging */
+	uint32_t kind;                 /* event kind enum value */
+	uint64_t sent;                 /* successfully sent event count */
+	uint64_t failed;               /* failed send count */
+	uint64_t last_lost;            /* last-queried BPF lost count (for dedup) */
 };
 
 /*
- * bpf_entry —— 一个已加载的 BPF 程序的完整状态
- * ==============================================
- * 包含 BPF 对象、ring buffer、tracepoint 链接、统计上下文。
+ * bpf_entry — complete state of one loaded BPF program
+ * ====================================================
+ * Contains BPF object, ring buffer, tracepoint links, and stats context.
  */
 struct bpf_entry {
-	const char       *file;              /* BPF .o 文件路径 */
-	struct bpf_object *obj;              /* libbpf 对象句柄 */
-	struct ring_buffer *rb;              /* ring buffer 消费者 */
-	struct bpf_link   *links[MAX_LINKS]; /* BPF 程序 attach 后的链接（每个 tracepoint 一个） */
-	int   link_count;                    /* 实际链接数 */
-	struct event_ctx ctx;                /* 统计与上报上下文 */
+	const char       *file;              /* BPF .o file path */
+	struct bpf_object *obj;              /* libbpf object handle */
+	struct ring_buffer *rb;              /* ring buffer consumer */
+	struct bpf_link   *links[MAX_LINKS]; /* BPF program attach links (one per tracepoint) */
+	int   link_count;                    /* actual link count */
+	struct event_ctx ctx;                /* stats and reporting context */
 };
 
 /* ================================================================
- * 信号处理
+ * Signal handling
  * ================================================================ */
 
 /*
- * on_signal —— 信号处理器，设置 quit 标志让主循环优雅退出
- * @sig: 信号编号（SIGINT 或 SIGTERM）
+ * on_signal — signal handler, sets quit flag for graceful shutdown
+ * @sig: signal number (SIGINT or SIGTERM)
  */
 static void on_signal(int sig)
 {
@@ -95,16 +95,15 @@ static void on_signal(int sig)
 }
 
 /* ================================================================
- * BPF 丢失计数查询
+ * BPF lost-count query
  * ================================================================ */
 
 /*
- * read_lost —— 读取 BPF stats map 中的丢失事件累计值
- * @ctx: 事件上下文（包含 stats_fd 和 last_lost 缓存）
- * 返回值: 当前丢失总数
+ * read_lost — read cumulative lost-event count from BPF stats map
+ * @ctx: event context (contains stats_fd and last_lost cache)
+ * Returns: current total lost count
  *
- * stats map 是一个 BPF_MAP_TYPE_ARRAY，key=0 处存储 bump_lost() 的累加值。
- * last_lost 用于缓存上次读取值，但实际看起来直接返回了读到的值。
+ * stats map is a BPF_MAP_TYPE_ARRAY; key=0 stores the bump_lost() accumulator.
  */
 static uint64_t read_lost(struct event_ctx *ctx)
 {
@@ -119,23 +118,24 @@ static uint64_t read_lost(struct event_ctx *ctx)
 }
 
 /* ================================================================
- * Ring Buffer 回调 —— 格式转换 + 上报
+ * Ring buffer callbacks — format conversion + report
  * ================================================================ */
 
 /*
- * report_sched —— 处理一条调度延迟事件的 ring buffer 回调
- * @ctx:  event_ctx 指针（由 ring_buffer__new 注册时传入）
- * @data: ring buffer 中的原始数据（struct sched_event）
- * @size: 数据大小
- * 返回值: 0（ring buffer 回调的约定）
+ * report_sched — ring buffer callback for a scheduler latency event
+ * @ctx:  event_ctx pointer (registered via ring_buffer__new)
+ * @data: raw data from ring buffer (struct sched_event)
+ * @size: data size
+ * Returns: 0 (ring buffer callback convention)
  *
- * 【处理流程】
- * 1. 校验数据大小
- * 2. 将 struct sched_event 转换为 struct kdiag_user_event
- * 3. 调用 kdiag_event_report() 上报给 kdiag.ko（不等待 ACK）
- * 4. 打印 JSON 格式日志到 stdout
+ * Flow:
+ * 1. Validate data size
+ * 2. Convert struct sched_event → struct kdiag_user_event
+ * 3. Call kdiag_event_report() to report to kdiag.ko (fire-and-forget)
+ * 4. Print JSON log to stdout
  *
- * 不等待 ACK 的原因：BPF 可能每秒产生大量事件，逐个等 ACK 会拖慢采集。
+ * No ACK wait: BPF can produce thousands of events per second;
+ * waiting for ACK on each one would throttle collection.
  */
 static int report_sched(void *ctx, void *data, size_t size)
 {
@@ -146,7 +146,7 @@ static int report_sched(void *ctx, void *data, size_t size)
 	if (size < sizeof(*e))
 		return 0;
 
-	/* 格式转换：sched_event → kdiag_user_event */
+	/* format conversion: sched_event → kdiag_user_event */
 	event.pid      = e->pid;
 	event.kind     = ectx->kind;
 	event.value_ns = e->delta_ns;
@@ -156,7 +156,7 @@ static int report_sched(void *ctx, void *data, size_t size)
 	         "prev_pid=%u prev_comm=%s delta_ns=%llu",
 	         e->prev_pid, e->prev_comm, (unsigned long long)e->delta_ns);
 
-	/* 上报给 kdiag.ko（fire-and-forget 模式） */
+	/* report to kdiag.ko (fire-and-forget mode) */
 	if (kdiag_event_report(ectx->client, &event, 0) == 0) {
 		ectx->sent++;
 		printf("{\"source\":\"bpf_loader\",\"kind\":\"%s\",\"pid\":%u,"
@@ -171,13 +171,13 @@ static int report_sched(void *ctx, void *data, size_t size)
 }
 
 /*
- * report_syscall —— 处理一条系统调用延迟事件的 ring buffer 回调
- * @ctx:  event_ctx 指针
- * @data: 原始数据（struct syscall_event）
- * @size: 数据大小
- * 返回值: 0
+ * report_syscall — ring buffer callback for a syscall latency event
+ * @ctx:  event_ctx pointer
+ * @data: raw data (struct syscall_event)
+ * @size: data size
+ * Returns: 0
  *
- * 流程与 report_sched 相同，区别在于数据来源是 syscall_event。
+ * Same flow as report_sched but sourced from syscall_event.
  */
 static int report_syscall(void *ctx, void *data, size_t size)
 {
@@ -188,8 +188,8 @@ static int report_syscall(void *ctx, void *data, size_t size)
 	if (size < sizeof(*e))
 		return 0;
 
-	/* 格式转换：syscall_event → kdiag_user_event */
-	event.pid      = e->tgid;     /* 使用 tgid 作为进程标识（PID） */
+	/* format conversion: syscall_event → kdiag_user_event */
+	event.pid      = e->tgid;     /* use tgid as process identifier (PID) */
 	event.kind     = ectx->kind;
 	event.value_ns = e->delta_ns;
 	event.lost     = read_lost(ectx);
@@ -199,7 +199,7 @@ static int report_syscall(void *ctx, void *data, size_t size)
 	         e->tgid, (unsigned long long)e->id,
 	         (unsigned long long)e->delta_ns);
 
-	/* 上报给 kdiag.ko */
+	/* report to kdiag.ko */
 	if (kdiag_event_report(ectx->client, &event, 0) == 0) {
 		ectx->sent++;
 		printf("{\"source\":\"bpf_loader\",\"kind\":\"%s\",\"pid\":%u,"
@@ -214,19 +214,19 @@ static int report_syscall(void *ctx, void *data, size_t size)
 }
 
 /* ================================================================
- * BPF 程序加载与管理
+ * BPF program loading and management
  * ================================================================ */
 
 /*
- * setup_ring_buffer —— 创建 ring buffer 消费者
- * @obj:     已加载的 BPF 对象
- * @ctx:     传递给回调的上下文指针
- * @cb:      回调函数（report_sched 或 report_syscall）
- * @out_rb:  输出参数，创建的 ring_buffer 句柄
- * 返回值: 0=成功, <0=错误码
+ * setup_ring_buffer — create a ring buffer consumer
+ * @obj:    loaded BPF object
+ * @ctx:    context pointer passed to the callback
+ * @cb:     callback function (report_sched or report_syscall)
+ * @out_rb: output, created ring_buffer handle
+ * Returns: 0 on success, <0 on error
  *
- * 在 BPF 对象中查找名为 "events" 的 map（ring buffer 类型），
- * 然后用 libbpf 的 ring_buffer__new() 创建消费者。
+ * Finds the map named "events" (ring buffer type) in the BPF object,
+ * then creates a consumer via libbpf's ring_buffer__new().
  */
 static int setup_ring_buffer(struct bpf_object *obj, void *ctx,
                              ringbuf_cb cb, struct ring_buffer **out_rb)
@@ -246,24 +246,24 @@ static int setup_ring_buffer(struct bpf_object *obj, void *ctx,
 }
 
 /*
- * load_and_attach —— 加载并挂载一个 BPF 程序
- * @path:   BPF .o 文件路径
- * @name:   程序名称（"sched"/"syscall"）
- * @kind:   事件类型
- * @cb:     ring buffer 回调函数
- * @client: kdiag Netlink 客户端
- * @entry:  输出参数，填充加载后的 BPF 程序状态
- * 返回值: 0=成功, <0=错误码
+ * load_and_attach — load and attach one BPF program
+ * @path:   BPF .o file path
+ * @name:   program name ("sched"/"syscall")
+ * @kind:   event kind
+ * @cb:     ring buffer callback
+ * @client: kdiag Netlink client
+ * @entry:  output, filled with loaded BPF program state
+ * Returns: 0 on success, <0 on error
  *
- * 【执行流程】
- * 1. 初始化 entry 结构体
- * 2. bpf_object__open_file(): 打开 .o 文件，解析 BPF 程序和 map
- * 3. bpf_object__load(): 加载到内核（通过 bpf() 系统调用）
- * 4. 遍历所有 BPF 程序，bpf_program__attach() 挂载到 tracepoint
- * 5. 查找 stats map（丢失计数）
- * 6. setup_ring_buffer() 创建 ring buffer 消费者
+ * Flow:
+ * 1. Initialise entry struct
+ * 2. bpf_object__open_file(): open .o file, parse BPF programs and maps
+ * 3. bpf_object__load(): load into kernel (via bpf() syscall)
+ * 4. Iterate all BPF programs, bpf_program__attach() to tracepoints
+ * 5. Find stats map (lost count)
+ * 6. setup_ring_buffer() create ring buffer consumer
  *
- * 失败时会自动清理已分配的资源（goto fail 模式）。
+ * On failure, auto-cleans allocated resources (goto fail pattern).
  */
 static int load_and_attach(const char *path, const char *name,
                            uint32_t kind, ringbuf_cb cb,
@@ -273,7 +273,7 @@ static int load_and_attach(const char *path, const char *name,
 	struct bpf_program *prog;
 	int ret;
 
-	/* ① 初始化 entry */
+	/* ① Initialise entry */
 	memset(entry, 0, sizeof(*entry));
 	entry->file          = path;
 	entry->ctx.client    = client;
@@ -281,17 +281,17 @@ static int load_and_attach(const char *path, const char *name,
 	entry->ctx.name      = name;
 	entry->ctx.stats_fd  = -1;
 
-	/* ② 打开 BPF 对象文件（解析但不加载到内核） */
+	/* ② Open BPF object file (parse but don't load into kernel) */
 	entry->obj = bpf_object__open_file(path, NULL);
 	if (!entry->obj)
 		return -errno;
 
-	/* ③ 加载 BPF 程序到内核（验证并 JIT 编译） */
+	/* ③ Load BPF programs into kernel (validate & JIT compile) */
 	ret = bpf_object__load(entry->obj);
 	if (ret)
 		goto fail;
 
-	/* ④ 遍历所有 program，挂载到 tracepoint */
+	/* ④ Iterate all programs, attach to tracepoints */
 	bpf_object__for_each_program(prog, entry->obj) {
 		struct bpf_link *link = bpf_program__attach(prog);
 
@@ -307,7 +307,7 @@ static int load_and_attach(const char *path, const char *name,
 		entry->links[entry->link_count++] = link;
 	}
 
-	/* ⑤ 查找 stats map（可选，用于读取丢失计数） */
+	/* ⑤ Find stats map (optional, for reading lost count) */
 	{
 		struct bpf_map *stats = bpf_object__find_map_by_name(entry->obj, "stats");
 
@@ -315,7 +315,7 @@ static int load_and_attach(const char *path, const char *name,
 			entry->ctx.stats_fd = bpf_map__fd(stats);
 	}
 
-	/* ⑥ 创建 ring buffer 消费者 */
+	/* ⑥ Create ring buffer consumer */
 	ret = setup_ring_buffer(entry->obj, &entry->ctx, cb, &entry->rb);
 	if (ret)
 		goto fail;
@@ -323,7 +323,7 @@ static int load_and_attach(const char *path, const char *name,
 	return 0;
 
 fail:
-	/* 清理：顺序与分配相反 */
+	/* clean up in reverse allocation order */
 	if (entry->rb) {
 		ring_buffer__free(entry->rb);
 		entry->rb = NULL;
@@ -341,10 +341,10 @@ fail:
 }
 
 /*
- * cleanup_entry —— 清理一个 BPF 程序的所有资源
- * @entry: 要清理的 BPF 程序状态
+ * cleanup_entry — release all resources of one BPF program
+ * @entry: BPF program state to clean up
  *
- * 释放 ring buffer、断开 tracepoint 链接、关闭 BPF 对象。
+ * Frees ring buffer, detaches tracepoint links, closes BPF object.
  */
 static void cleanup_entry(struct bpf_entry *entry)
 {
@@ -364,21 +364,21 @@ static void cleanup_entry(struct bpf_entry *entry)
 }
 
 /* ================================================================
- * 主函数
+ * main
  * ================================================================ */
 
 /*
- * main —— BPF 采集器入口
- * =======================
+ * main — BPF collector entry point
+ * =================================
  *
- * 【执行流程】
- * 1. 注册信号处理器（SIGINT/SIGTERM 优雅退出）
- * 2. kdiag_client_open() —— 打开与 kdiag.ko 的 Netlink 连接
- * 3. 遍历预定义的 BPF 程序列表，逐个 load_and_attach()
- * 4. 主循环：轮询 ring buffer，有新数据时触发回调上报
- * 5. 收到退出信号后，打印汇总统计，清理资源
+ * Flow:
+ * 1. Register signal handlers (SIGINT/SIGTERM for graceful shutdown)
+ * 2. kdiag_client_open() — open Netlink connection to kdiag.ko
+ * 3. Iterate predefined BPF program list, load_and_attach() each
+ * 4. Main loop: poll ring buffers; callbacks fire on new data
+ * 5. On quit signal, print summary stats, clean up all resources
  *
- * 返回值: 0=正常退出, 1=初始化失败
+ * Returns: 0 = normal exit, 1 = initialisation failure
  */
 int main(int argc, char *argv[])
 {
@@ -388,34 +388,34 @@ int main(int argc, char *argv[])
 	int loaded = 0;
 	int ret;
 
-	/* 预定义的 BPF 程序列表（可扩展） */
+	/* predefined BPF program list (extensible) */
 	struct {
-		const char *file;   /* .o 文件名（相对于 dir） */
-		const char *name;   /* 显示名称 */
-		uint32_t    kind;   /* 事件类型 */
-		ringbuf_cb  cb;     /* ring buffer 回调 */
+		const char *file;   /* .o file name (relative to dir) */
+		const char *name;   /* display name */
+		uint32_t    kind;   /* event kind */
+		ringbuf_cb  cb;     /* ring buffer callback */
 	} progs[] = {
 		{ "sched_latency.bpf.o",   "sched",   KDIAG_KIND_SCHED,   report_sched },
 		{ "syscall_latency.bpf.o", "syscall", KDIAG_KIND_SYSCALL, report_syscall },
 	};
 
-	/* ① 注册信号处理：Ctrl-C 或 kill 时优雅退出 */
+	/* ① Register signal handlers: Ctrl-C or kill triggers graceful exit */
 	signal(SIGINT, on_signal);
 	signal(SIGTERM, on_signal);
 
-	/* ② 打开 kdiag 连接 */
+	/* ② Open kdiag connection */
 	ret = kdiag_client_open(&client);
 	if (ret) {
 		fprintf(stderr, "open kdiag netlink failed: %d\n", ret);
 		return 1;
 	}
 
-	/* ③ 加载 BPF 程序 */
+	/* ③ Load BPF programs */
 	for (int i = 0; i < (int)(sizeof(progs) / sizeof(progs[0])); i++) {
 		char path[512];
 
 		snprintf(path, sizeof(path), "%s/%s", dir, progs[i].file);
-		/* 先检查文件是否存在 */
+		/* check file existence first */
 		if (access(path, R_OK) != 0) {
 			fprintf(stderr, "skip %s: %s\n", path, strerror(errno));
 			continue;
@@ -438,7 +438,7 @@ int main(int argc, char *argv[])
 	printf("%d BPF program(s) active, forwarding events into kdiag.ko\n",
 	       loaded);
 
-	/* ④ 主循环：轮询 ring buffer */
+	/* ④ Main loop: poll ring buffers */
 	while (!quit) {
 		int did_work = 0;
 
@@ -450,16 +450,16 @@ int main(int argc, char *argv[])
 				fprintf(stderr, "ring_buffer__consume(%s): %d\n",
 				        entries[i].ctx.name, ret);
 			} else if (ret > 0) {
-				did_work = 1;  /* 至少处理了一条事件 */
+				did_work = 1;  /* at least one event processed */
 			}
 		}
 
-		/* 如果没有新事件，睡 10ms 避免空转烧 CPU */
+		/* if no new events, sleep 10ms to avoid busy-spinning */
 		if (!did_work)
 			usleep(10000);
 	}
 
-	/* ⑤ 退出：打印汇总统计，清理资源 */
+	/* ⑤ Exit: print summary stats, clean up resources */
 	for (int i = 0; i < loaded; i++) {
 		printf("summary %s sent=%llu failed=%llu lost=%llu\n",
 		       entries[i].ctx.name,

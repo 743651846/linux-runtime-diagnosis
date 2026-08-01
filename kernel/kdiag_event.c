@@ -1,20 +1,21 @@
 // SPDX-License-Identifier: GPL-2.0
 /*
- * kdiag_event.c —— 事件封装与 Netlink 多播发送
- * =============================================
+ * kdiag_event.c — event packing and Netlink multicast send
+ * ========================================================
  *
- * 【本文件职责】
- * 1. 维护两个原子计数器（event_count、drop_count）
- * 2. 实现 kdiag_event_emit()：将事件打包成 Netlink 消息并多播
- * 3. 实现 kdiag_stats_snapshot()：读取计数器快照
+ * This file is responsible for:
+ * 1. Maintaining two atomic counters (event_count, drop_count)
+ * 2. kdiag_event_emit(): pack an event into a Netlink message and multicast
+ * 3. kdiag_stats_snapshot(): read a snapshot of the counters
  *
- * 【多播 vs 单播】
- * - kdiag_event_emit() 使用 genlmsg_multicast()：一条消息，所有订阅者都收到
- * - kdiag_cmd_stat_get() 使用 genlmsg_reply()：只回复给发请求的那个人
+ * Multicast vs. unicast:
+ * - kdiag_event_emit() uses genlmsg_multicast(): one message, all subscribers receive it
+ * - kdiag_cmd_stat_get() uses genlmsg_reply(): only the requester gets the reply
  *
- * 【原子操作】
- * event_count 和 drop_count 使用 atomic64_t 而非普通变量，
- * 因为可能有多个 CPU 同时调用（BPF 事件可能从不同核心涌入）。
+ * Atomic operations:
+ * event_count and drop_count use atomic64_t (not plain variables)
+ * because multiple CPUs may call concurrently (BPF events can arrive from
+ * different cores).
  */
 
 #include <linux/atomic.h>
@@ -23,31 +24,32 @@
 #include <net/genetlink.h>
 #include "kdiag.h"
 
-/* ---- 外部引用 ---- */
+/* ---- External reference ---- */
 /*
- * 引用 kdiag_netlink.c 中定义的协议族结构体。
- * genlmsg_multicast 需要知道是哪个 family 下的多播组。
+ * References the family struct defined in kdiag_netlink.c.
+ * genlmsg_multicast needs to know which family's multicast group to use.
  */
 extern struct genl_family kdiag_genl_family;
 
-/* ---- 原子计数器 ---- */
+/* ---- Atomic counters ---- */
 /*
- * event_count: 成功通过多播发出的事件总数
- * drop_count:  多播发送失败（-ESRCH 表示无监听者，-ENOBUFS 表示缓冲区满）的次数
+ * event_count: total events successfully sent via multicast
+ * drop_count:  multicast send failures (-ESRCH = no listener, -ENOBUFS = buffer full)
  *
- * atomic64_t 保证多核并发场景下的计数正确性。
+ * atomic64_t guarantees correctness under concurrent multi-core access.
  */
 static atomic64_t event_count = ATOMIC64_INIT(0);
 static atomic64_t drop_count  = ATOMIC64_INIT(0);
 
-/* ---- 公开函数 ---- */
+/* ---- Public functions ---- */
 
 /*
- * kdiag_stats_snapshot —— 读取计数器当前值的原子快照
- * @events: 输出参数，接收 event_count 当前值（可为 NULL 表示不关心）
- * @drops:  输出参数，接收 drop_count 当前值（可为 NULL 表示不关心）
+ * kdiag_stats_snapshot — atomic snapshot of current counter values
+ * @events: output, receives current event_count (may be NULL)
+ * @drops:  output, receives current drop_count (may be NULL)
  *
- * 使用 atomic64_read() 保证一次读取就是完整的 64 位值（不会读到"半个"更新）。
+ * Uses atomic64_read() to ensure a complete 64-bit value in one read
+ * (no torn reads).
  */
 void kdiag_stats_snapshot(u64 *events, u64 *drops)
 {
@@ -58,24 +60,25 @@ void kdiag_stats_snapshot(u64 *events, u64 *drops)
 }
 
 /*
- * kdiag_event_emit —— 将一条事件通过 Netlink 多播发送
- * @event: 指向已填充好的事件结构体（不能为 NULL）
- * 返回值: 0=成功, <0=错误码
+ * kdiag_event_emit — multicast an event via Netlink
+ * @event: pointer to a filled event struct (must not be NULL)
+ * Returns: 0 on success, <0 on error
  *
- * 【处理流程】
- * 1. 校验参数（event 不能为 NULL）
- * 2. 用 genlmsg_new() 创建一条新的 Netlink 消息
- * 3. 用 genlmsg_put() 写入外层+内层信封头
- * 4. 用 nla_put_xxx() 逐一填入事件属性
- * 5. 用 genlmsg_end() 封好信封
- * 6. 递增 event_count
- * 7. 调用 genlmsg_multicast() 多播给 "events" 组的所有订阅者
- * 8. 如果发送失败，递增 drop_count
+ * Flow:
+ * 1. Validate parameter (event must not be NULL)
+ * 2. Create a new Netlink message via genlmsg_new()
+ * 3. Write outer+inner envelope headers via genlmsg_put()
+ * 4. Fill event attributes one-by-one via nla_put_xxx()
+ * 5. Seal the envelope via genlmsg_end()
+ * 6. Increment event_count
+ * 7. Multicast to all subscribers of the "events" group via genlmsg_multicast()
+ * 8. If send fails, increment drop_count
  *
- * 【关于 ESRCH 错误】
- * 当没有任何进程加入 "events" 多播组时，genlmsg_multicast 返回 -ESRCH。
- * 这不是真正的错误——只是没有订阅者。所以这里把 ESRCH 当作成功处理。
- * 但其他错误（如 ENOBUFS）仍会向上报告。
+ * About ESRCH:
+ * When no process has joined the "events" multicast group, genlmsg_multicast
+ * returns -ESRCH.  This is not a real error — there's just no subscriber.
+ * So we treat ESRCH as success.  Other errors (e.g. ENOBUFS) are still
+ * reported upwards.
  */
 int kdiag_event_emit(const struct kdiag_event *event)
 {
@@ -83,31 +86,32 @@ int kdiag_event_emit(const struct kdiag_event *event)
 	void *hdr;
 	int ret;
 
-	/* ① 参数校验 */
+	/* ① Parameter validation */
 	if (!event)
 		return -EINVAL;
 
-	/* ② 创建一条新的 Netlink 消息（内核网络缓冲区） */
+	/* ② Create a new Netlink message (kernel network buffer) */
 	skb = genlmsg_new(NLMSG_DEFAULT_SIZE, GFP_KERNEL);
 	if (!skb)
-		return -ENOMEM;  /* 内核内存不足 */
+		return -ENOMEM;
 
-	/* ③ 写入 Netlink 消息头（外层+内层信封）
-	 *    参数说明：
-	 *    - skb:            网络缓冲区
-	 *    - 0, 0:           portid 和 seq（内核发送用 0）
-	 *    - kdiag_genl_family: 所属协议族
-	 *    - KDIAG_CMD_EVENT_EMIT: 命令号（表明这是一条多播事件推送）
+	/* ③ Write Netlink message headers (outer + inner envelope).
+	 *    Parameters:
+	 *    - skb:              network buffer
+	 *    - 0, 0:             portid and seq (0 when kernel sends)
+	 *    - kdiag_genl_family: owning family
+	 *    - KDIAG_CMD_EVENT_EMIT: command number (marks this as a multicast push)
 	 */
 	hdr = genlmsg_put(skb, 0, 0, &kdiag_genl_family, 0,
 	                  KDIAG_CMD_EVENT_EMIT);
 	if (!hdr) {
 		nlmsg_free(skb);
-		return -EMSGSIZE;  /* 消息空间不足 */
+		return -EMSGSIZE;
 	}
 
-	/* ④ 逐一填入事件属性（类型安全的序列化）
-	 *    如果任何一个 nla_put 失败，说明消息空间不足，回滚并释放。
+	/* ④ Fill event attributes one-by-one (type-safe serialization).
+	 *    If any nla_put fails, the message has insufficient space;
+	 *    roll back and release.
 	 */
 	if (nla_put_u32(skb, KDIAG_ATTR_PID, event->pid) ||
 	    nla_put_u32(skb, KDIAG_ATTR_KIND, event->kind) ||
@@ -117,31 +121,31 @@ int kdiag_event_emit(const struct kdiag_event *event)
 	    nla_put_string(skb, KDIAG_ATTR_MESSAGE, event->message) ||
 	    nla_put_u64_64bit(skb, KDIAG_ATTR_LOST, event->lost,
 	                      KDIAG_ATTR_UNSPEC)) {
-		genlmsg_cancel(skb, hdr);  /* 回滚：丢弃已写入的数据 */
-		nlmsg_free(skb);           /* 释放网络缓冲区 */
+		genlmsg_cancel(skb, hdr);  /* roll back written data */
+		nlmsg_free(skb);           /* release network buffer */
 		return -EMSGSIZE;
 	}
 
-	/* ⑤ 封好信封（更新 nlmsg_len 等长度字段） */
+	/* ⑤ Seal the envelope (update nlmsg_len etc.) */
 	genlmsg_end(skb, hdr);
 
-	/* ⑥ 原子递增事件计数 */
+	/* ⑥ Atomically increment event count */
 	atomic64_inc(&event_count);
 
-	/* ⑦ 多播发送给 "events" 组的所有订阅者
-	 *    genlmsg_multicast 参数：
-	 *    - &kdiag_genl_family: 协议族
-	 *    - skb:               要发送的消息
-	 *    - 0:                 多播组索引（0 = 第一个组，即 "events"）
+	/* ⑦ Multicast to all "events" group subscribers.
+	 *    genlmsg_multicast parameters:
+	 *    - &kdiag_genl_family: family
+	 *    - skb:               message to send
+	 *    - 0:                 multicast group index (0 = first group, i.e. "events")
 	 *    - 0:                 flags
-	 *    - GFP_KERNEL:        内存分配标志
+	 *    - GFP_KERNEL:        memory allocation flags
 	 */
 	ret = genlmsg_multicast(&kdiag_genl_family, skb, 0, 0, GFP_KERNEL);
 	if (ret) {
-		/* ⑧ 发送失败时递增丢弃计数 */
+		/* ⑧ Increment drop count on failure */
 		atomic64_inc(&drop_count);
 
-		/* -ESRCH 不是真正的错误：只是暂时没有订阅者，当作成功 */
+		/* -ESRCH is not a real error: just no subscriber yet; treat as success */
 		return ret == -ESRCH ? 0 : ret;
 	}
 

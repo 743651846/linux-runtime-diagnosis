@@ -1,28 +1,27 @@
 #!/usr/bin/env bash
 # ============================================================
-# build.sh —— 一键构建脚本
+# build.sh — one-command build script
 # ============================================================
 #
-# 【用途】
-# 先检查开发环境，然后编译全部组件。
+# Checks the dev environment, then builds all components.
 #
-# 【执行流程】
-# 1. ./scripts/check-env.sh  — 检查编译依赖是否就绪
-# 2. make all                 — 编译用户态 + 内核模块 + BPF
+# Flow:
+# 1. ./scripts/check-env.sh  — verify build dependencies
+# 2. make all                 — compile user-space + kernel module + BPF
 #
-# 【使用方式】
+# Usage:
 #   bash ./scripts/build.sh
 
-set -euo pipefail  # 严格模式：出错立即退出，未定义变量报错，管道错误传递
+set -euo pipefail  # strict mode: exit on error, undefined var, pipe failure
 
-# 定位到项目根目录
+# locate project root
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 cd "$ROOT"
 
-# ① 环境检查
+# ① Environment check
 ./scripts/check-env.sh
 
-# ② 全量编译
+# ② Full build
 make all
 
 echo 'build complete'

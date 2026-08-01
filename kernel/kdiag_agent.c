@@ -1,20 +1,20 @@
 // SPDX-License-Identifier: GPL-2.0
 /*
- * kdiag_agent.c —— 内核模块入口与出口
- * ====================================
+ * kdiag_agent.c — kernel module entry and exit
+ * ============================================
  *
- * 【本文件职责】
- * 这是 kdiag.ko 内核模块的"大门"：
- * 1. kdiag_init():  模块加载时调用，注册 Netlink 协议族，可选自检
- * 2. kdiag_exit():  模块卸载时调用，注销 Netlink 协议族
+ * This file is the "front door" of kdiag.ko:
+ * 1. kdiag_init():  called at module load, registers the Netlink family,
+ *                   optionally runs a self-test
+ * 2. kdiag_exit():  called at module unload, unregisters the Netlink family
  *
- * 【insmod/modprobe 与 rmmod 的关系】
- *   insmod kdiag.ko  → 内核调用 kdiag_init()
- *   rmmod kdiag      → 内核调用 kdiag_exit()
+ * insmod/modprobe vs. rmmod:
+ *   insmod kdiag.ko  → kernel calls kdiag_init()
+ *   rmmod kdiag      → kernel calls kdiag_exit()
  *
- * 【模块参数】
- *   selftest_emit=1  → 加载后立即发送一条测试事件，验证通断
- *   用法: sudo insmod kdiag.ko selftest_emit=1
+ * Module parameter:
+ *   selftest_emit=1  → send a test event after load to verify the path
+ *   Usage: sudo insmod kdiag.ko selftest_emit=1
  */
 
 #include <linux/init.h>
@@ -22,33 +22,34 @@
 #include <linux/module.h>
 #include "kdiag.h"
 
-/* ---- 模块参数 ---- */
+/* ---- Module parameter ---- */
 /*
- * selftest_emit —— 模块加载参数
- * 设为非零时，模块加载后会立即构造并发送一条测试事件。
- * 用于验证 bpf_loader → kdiag.ko → kdiagd 整个链路是否通畅。
+ * selftest_emit — load-time parameter
+ * When non-zero, the module constructs and sends a test event immediately
+ * after loading.  Used to verify the bpf_loader → kdiag.ko → kdiagd path.
  *
- * 权限 0644 = 属主可读写，其他用户只读（可在 /sys/module/kdiag/parameters/ 查看）
+ * Permission 0644 = owner RW, others R (visible under /sys/module/kdiag/parameters/)
  */
 static int selftest_emit;
 module_param(selftest_emit, int, 0644);
-MODULE_PARM_DESC(selftest_emit, "加载模块后发送一条示例事件 (emit one sample event after module load)");
+MODULE_PARM_DESC(selftest_emit, "emit one sample event after module load");
 
-/* ---- 模块初始化函数 ---- */
+/* ---- Module init ---- */
 /*
- * kdiag_init —— 模块加载入口
- * ===========================
- * 由内核在 insmod/modprobe 时自动调用（通过 module_init 宏注册）。
+ * kdiag_init — module load entry point
+ * =====================================
+ * Called automatically by the kernel on insmod/modprobe (via module_init).
  *
- * 【执行流程】
- * 1. 打印加载日志
- * 2. 调用 kdiag_netlink_init() 向内核 Netlink 子系统注册 "kdiag" 协议族
- * 3. 如果 selftest_emit 参数非零，构造一条 sched 类型的测试事件并发送
- * 4. 打印加载完成日志
+ * Flow:
+ * 1. Print load log
+ * 2. Call kdiag_netlink_init() to register the "kdiag" family
+ * 3. If selftest_emit is non-zero, construct a sched test event and send it
+ * 4. Print load-complete log
  *
- * 返回值: 0=加载成功, <0=加载失败（模块不会被加载）
+ * Returns: 0 = loaded successfully, <0 = load failed (module will not load)
  *
- * __init 宏: 表示此函数只在初始化阶段使用，之后内核可回收其内存。
+ * __init: this function is only used during init; the kernel may reclaim
+ * its memory afterwards.
  */
 static int __init kdiag_init(void)
 {
@@ -56,22 +57,23 @@ static int __init kdiag_init(void)
 
 	pr_info("kdiag: loading event bridge\n");
 
-	/* ① 注册 Netlink 协议族 —— 这是模块的核心动作 */
+	/* ① Register Netlink family — the core action of this module */
 	ret = kdiag_netlink_init();
 	if (ret)
-		return ret;  /* 注册失败，模块加载失败 */
+		return ret;  /* registration failed → module load fails */
 
-	/* ② 可选自检：发送一条测试事件 */
+	/* ② Optional self-test: send a test event */
 	if (selftest_emit) {
 		/*
-		 * 构造一条 sched 类型的测试事件。
-		 * current 是内核宏，总是指向当前正在执行的进程的 task_struct。
+		 * Construct a sched-type test event.
+		 * `current` is a kernel macro that always points to the
+		 * currently executing process's task_struct.
 		 */
 		struct kdiag_event event = {
-			.pid      = current->pid,         /* 当前进程 PID */
-			.kind     = KDIAG_KIND_SCHED,     /* 事件类型：调度 */
-			.value_ns = 123456789ULL,          /* 一个固定的测试值 */
-			.lost     = 0,                    /* 无丢失 */
+			.pid      = current->pid,         /* current process PID */
+			.kind     = KDIAG_KIND_SCHED,     /* event kind: sched */
+			.value_ns = 123456789ULL,          /* fixed test value */
+			.lost     = 0,                    /* no loss */
 		};
 
 		strscpy(event.comm, current->comm, sizeof(event.comm));
@@ -83,17 +85,17 @@ static int __init kdiag_init(void)
 	return 0;
 }
 
-/* ---- 模块卸载函数 ---- */
+/* ---- Module exit ---- */
 /*
- * kdiag_exit —— 模块卸载入口
- * ===========================
- * 由内核在 rmmod 时自动调用（通过 module_exit 宏注册）。
+ * kdiag_exit — module unload entry point
+ * ======================================
+ * Called automatically by the kernel on rmmod (via module_exit).
  *
- * 【执行流程】
- * 1. 调用 kdiag_netlink_exit() 从内核注销 "kdiag" 协议族
- * 2. 打印卸载日志
+ * Flow:
+ * 1. Call kdiag_netlink_exit() to unregister the "kdiag" family
+ * 2. Print unload log
  *
- * __exit 宏: 表示此函数只在卸载时使用（若模块编译进内核则会被丢弃）。
+ * __exit: this function is only used at unload (discarded if built-in).
  */
 static void __exit kdiag_exit(void)
 {
@@ -101,18 +103,19 @@ static void __exit kdiag_exit(void)
 	pr_info("kdiag: unloaded\n");
 }
 
-/* ---- 注册入口/出口到内核 ---- */
+/* ---- Register entry/exit with the kernel ---- */
 /*
- * module_init / module_exit —— 告诉内核"加载/卸载时调哪个函数"
+ * module_init / module_exit — tell the kernel which function to call
+ * at load/unload.
  *
- * 每个内核模块必须指定这两个宏。
- * 内核会把函数指针记录在模块的元数据中，
- * insmod 时调 module_init 指定的函数，rmmod 时调 module_exit 指定的函数。
+ * Every kernel module must specify these two macros.
+ * The kernel records the function pointers in the module's metadata;
+ * insmod calls the module_init function, rmmod calls module_exit.
  */
 module_init(kdiag_init);
 module_exit(kdiag_exit);
 
-/* ---- 模块元信息 ---- */
-MODULE_LICENSE("GPL");                                        /* 许可证：GPL（使用内核 API 必须） */
-MODULE_AUTHOR("linux-runtime-diagnosis");                     /* 作者 */
-MODULE_DESCRIPTION("Small Generic Netlink bridge for kdiag events"); /* 模块描述 */
+/* ---- Module metadata ---- */
+MODULE_LICENSE("GPL");                                        /* license: GPL (required for kernel APIs) */
+MODULE_AUTHOR("linux-runtime-diagnosis");                     /* author */
+MODULE_DESCRIPTION("Small Generic Netlink bridge for kdiag events"); /* description */

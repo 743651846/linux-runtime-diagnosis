@@ -1,36 +1,35 @@
 #!/usr/bin/env bash
 # ============================================================
-# mini-test.sh —— 小型端到端集成测试
+# mini-test.sh — small end-to-end integration test
 # ============================================================
 #
-# 【用途】
-# 验证整个系统的连通性：kdiagctl → kdiag.ko → kdiagd 链路是否正常。
+# Verifies the full system path: kdiagctl → kdiag.ko → kdiagd.
 #
-# 【测试流程】
-# 1. 生成临时配置文件（一条简单的 syscall 规则）
-# 2. 加载 kdiag.ko 内核模块
-# 3. 启动 kdiagd 守护进程（后台运行）
-# 4. 用 kdiagctl emit-test 发送一条超过阈值的测试事件
-# 5. 停止 kdiagd 并检查日志中是否出现了告警
-# 6. 清理（卸载模块、删除临时文件）
+# Test flow:
+# 1. Generate a temporary config file (one simple syscall rule)
+# 2. Load the kdiag.ko kernel module
+# 3. Start the kdiagd daemon (background)
+# 4. Send a test event exceeding the threshold via kdiagctl emit-test
+# 5. Stop kdiagd and verify an alert appears in the log
+# 6. Clean up (unload module, remove temp files)
 #
-# 【用法】
+# Usage:
 #   sudo bash ./scripts/mini-test.sh
-# （需要 root 权限来加载内核模块）
+# (root required to load the kernel module)
 
 set -euo pipefail
 
-# 定位到项目根目录
+# locate project root
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 
-# 创建临时目录（测试结束后自动删除）
+# create temp directory (auto-removed after test)
 TMP_DIR="$(mktemp -d)"
-LOG="$TMP_DIR/events.jsonl"           # 告警日志文件
-CONFIG="$TMP_DIR/kdiagd-test.json"    # 测试配置文件
-DAEMON_PID=""                          # kdiagd 进程 PID
+LOG="$TMP_DIR/events.jsonl"           # alert log file
+CONFIG="$TMP_DIR/kdiagd-test.json"    # test config file
+DAEMON_PID=""                          # kdiagd PID
 
-# cleanup —— 测试结束时的清理函数
-# 通过 trap EXIT 自动注册，确保即使出错也能清理干净。
+# cleanup — called at test end
+# Registered via trap EXIT to ensure clean-up even on error.
 cleanup() {
 	if [ -n "$DAEMON_PID" ] && kill -0 "$DAEMON_PID" >/dev/null 2>&1; then
 		kill -INT "$DAEMON_PID" >/dev/null 2>&1 || true
@@ -39,12 +38,12 @@ cleanup() {
 	sudo rmmod kdiag >/dev/null 2>&1 || true
 	rm -rf "$TMP_DIR"
 }
-trap cleanup EXIT  # 无论脚本如何退出，都执行 cleanup
+trap cleanup EXIT  # run cleanup regardless of how the script exits
 
 cd "$ROOT"
 
-# ---- ① 生成测试配置文件 ----
-# 定义一条规则：任何进程(syscall)延迟超过 1000ns 即告警（threshold_count=1，单次命中）
+# ---- ① Generate test config ----
+# Rule: any process with syscall latency > 1000ns triggers alert (threshold_count=1)
 cat > "$CONFIG" <<JSON
 {
   "log_path": "$LOG",
@@ -61,26 +60,26 @@ cat > "$CONFIG" <<JSON
 }
 JSON
 
-# ---- ② 加载内核模块 ----
-sudo rmmod kdiag >/dev/null 2>&1 || true   # 先卸载可能已加载的旧模块
-sudo insmod kernel/kdiag.ko                 # 加载新编译的模块
+# ---- ② Load kernel module ----
+sudo rmmod kdiag >/dev/null 2>&1 || true   # unload any previously loaded module
+sudo insmod kernel/kdiag.ko                 # load the freshly built module
 
-# ---- ③ 启动守护进程（后台运行） ----
+# ---- ③ Start daemon (background) ----
 ./user/kdiagd "$CONFIG" &
 DAEMON_PID="$!"
-sleep 1  # 等守护进程完成初始化
+sleep 1  # wait for daemon initialisation
 
-# ---- ④ 发送测试事件 ----
-# 发送一个 10ms (10000000ns) 的系统调用延迟事件，远超 1000ns 阈值
+# ---- ④ Send test event ----
+# Send a 10ms (10000000ns) syscall latency event, well above the 1000ns threshold
 sudo ./user/kdiagctl emit-test syscall 0 10000000 mini-test
-sleep 1  # 等待事件被多播、接收、匹配、写入日志
+sleep 1  # wait for multicast → receive → match → log write
 
-# ---- ⑤ 停止守护进程 ----
+# ---- ⑤ Stop daemon ----
 kill -INT "$DAEMON_PID" >/dev/null 2>&1 || true
 wait "$DAEMON_PID" >/dev/null 2>&1 || true
 DAEMON_PID=""
 
-# ---- ⑥ 验证结果 ----
+# ---- ⑥ Verify result ----
 if ! grep -q '"type":"alert"' "$LOG"; then
 	echo 'mini test failed: no alert written'
 	echo "--- log ---"

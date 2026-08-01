@@ -1,25 +1,26 @@
 // SPDX-License-Identifier: MIT
 /*
- * netlink_client.c —— Netlink 客户端库实现
- * ========================================
+ * netlink_client.c — Netlink client library implementation
+ * ========================================================
  *
- * 【本文件职责】
- * 封装用户态与 kdiag.ko 之间所有 Netlink 通信的细节：
- * 1. 消息构造：手工拼装 Netlink 三层结构（nlmsghdr → genlmsghdr → nlattr）
- * 2. 消息发送：sendto() 推送给内核
- * 3. 消息接收：recv() 拉取回复，遍历解析属性
- * 4. Family 解析：通过 Generic Netlink 控制通道查询 "kdiag" 的数字 ID
- * 5. 多播组解析：从 family 信息中提取 "events" 多播组 ID
- * 6. 属性读写工具：addattr / attr_data / attr_type / attr_copy_string
+ * Encapsulates all Netlink communication details between user-space and
+ * kdiag.ko:
+ * 1. Message construction: hand-assemble the three-layer Netlink structure
+ *    (nlmsghdr → genlmsghdr → nlattr)
+ * 2. Message send: push to kernel via sendto()
+ * 3. Message recv: pull reply via recv(), walk and parse attributes
+ * 4. Family resolve: query "kdiag" numeric ID via the Generic Netlink control channel
+ * 5. Multicast group resolve: extract "events" multicast group ID from family info
+ * 6. Attribute read/write helpers: addattr / attr_data / attr_type / attr_copy_string
  *
- * 【使用者】
- * - kdiagctl.c: 命令行管理工具（stat, emit-test）
- * - bpf_loader.c: BPF 事件采集器（实时上报事件）
- * - kdiagd.c: 守护进程（接收多播事件，规则匹配，生成告警）
+ * Users:
+ * - kdiagctl.c:  CLI admin tool (stat, emit-test)
+ * - bpf_loader.c: BPF event collector (real-time event reporting)
+ * - kdiagd.c:     daemon (receive multicast events, match rules, generate alerts)
  *
- * 【设计特点】
- * 零拷贝构造：所有数据直接在 char buf[8192] 上通过指针偏移拼装，
- * 不使用任何序列化库或中间对象。
+ * Design: zero-copy construction — all data is assembled directly on a
+ * char buf[8192] via pointer arithmetic, no serialisation library or
+ * intermediate objects.
  */
 
 #include <errno.h>
@@ -33,64 +34,65 @@
 #include <unistd.h>
 #include "netlink_client.h"
 
-/* ---- 常量 ---- */
-#define NL_BUFSZ 8192  /* Netlink 消息缓冲区大小（8KB，足够容纳所有 kdiag 消息） */
+/* ---- Constants ---- */
+#define NL_BUFSZ 8192  /* Netlink message buffer size (8 KB, enough for all kdiag messages) */
 
-/* ---- 平台兼容性补丁 ---- */
+/* ---- Platform compatibility shims ---- */
 /*
- * 以下是一组条件编译宏，用于在不同 Linux 发行版之间保持兼容。
- * 不同版本的内核头文件对 Netlink 辅助宏的定义位置可能不同，
- * 如果系统头文件没定义就自己补上。
+ * Conditional compilation macros for portability across Linux distros.
+ * Different kernel header versions may define Netlink helper macros in
+ * different places; we fill in what's missing.
  */
 
 #ifndef SOL_NETLINK
-#define SOL_NETLINK 270  /* setsockopt 的 Netlink 层级（某些老版本头文件没定义） */
+#define SOL_NETLINK 270  /* Netlink level for setsockopt (missing on some older headers) */
 #endif
 
 #ifndef NLA_ALIGN
 #define NLA_ALIGNTO 4
-#define NLA_ALIGN(len) (((len) + NLA_ALIGNTO - 1) & ~(NLA_ALIGNTO - 1))  /* 4字节对齐 */
+#define NLA_ALIGN(len) (((len) + NLA_ALIGNTO - 1) & ~(NLA_ALIGNTO - 1))  /* 4-byte alignment */
 #endif
 
 #ifndef NLA_HDRLEN
-#define NLA_HDRLEN ((int)NLA_ALIGN(sizeof(struct nlattr)))  /* 属性头长度（对齐后） */
+#define NLA_HDRLEN ((int)NLA_ALIGN(sizeof(struct nlattr)))  /* attribute header length (aligned) */
 #endif
 
 #ifndef NLA_OK
-#define NLA_OK(nla, len) ((len) >= (int)sizeof(struct nlattr) && \    /* 属性是否完整可读 */
+#define NLA_OK(nla, len) ((len) >= (int)sizeof(struct nlattr) && \    /* attribute complete & readable */
                           (nla)->nla_len >= sizeof(struct nlattr) && \
                           (nla)->nla_len <= (len))
 #endif
 
 #ifndef NLA_NEXT
-#define NLA_NEXT(nla, attrlen) ((attrlen) -= NLA_ALIGN((nla)->nla_len), \  /* 前进到下一个属性 */
+#define NLA_NEXT(nla, attrlen) ((attrlen) -= NLA_ALIGN((nla)->nla_len), \  /* advance to next attr */
                                 (struct nlattr *)(((char *)(nla)) + \
                                 NLA_ALIGN((nla)->nla_len)))
 #endif
 
 #ifndef NLA_F_NESTED
-#define NLA_F_NESTED (1 << 15)        /* 嵌套属性标志 */
+#define NLA_F_NESTED (1 << 15)        /* nested attribute flag */
 #endif
 
 #ifndef NLA_F_NET_BYTEORDER
-#define NLA_F_NET_BYTEORDER (1 << 14) /* 网络字节序标志 */
+#define NLA_F_NET_BYTEORDER (1 << 14) /* network byte order flag */
 #endif
 
 #ifndef NLA_TYPE_MASK
-#define NLA_TYPE_MASK ~(NLA_F_NESTED | NLA_F_NET_BYTEORDER)  /* 剥离标志位，只取类型号 */
+#define NLA_TYPE_MASK ~(NLA_F_NESTED | NLA_F_NET_BYTEORDER)  /* strip flags, keep type number */
 #endif
 
 /* ================================================================
- * 第 1 部分：Netlink 属性底层读写工具
+ * Part 1: Low-level Netlink attribute read/write helpers
  * ================================================================ */
 
 /*
- * attr_type —— 从 nlattr 中提取"纯净的"属性类型号
- * @nla: 指向属性的指针
- * 返回值: 去掉标志位后的 nla_type 值
+ * attr_type — extract the "clean" attribute type number from nlattr
+ * @nla: pointer to attribute
+ * Returns: nla_type value with flag bits stripped
  *
- * nla_type 的高位可能携带 NLA_F_NESTED / NLA_F_NET_BYTEORDER 等标志，
- * 所以不能直接拿来跟 KDIAG_ATTR_XXX 比较，必须先用 NLA_TYPE_MASK 过滤。
+ * nla_type's upper bits may carry NLA_F_NESTED / NLA_F_NET_BYTEORDER
+ * flags, so it cannot be compared directly to KDIAG_ATTR_XXX without
+ * filtering through NLA_TYPE_MASK.
  */
 static int attr_type(const struct nlattr *nla)
 {
@@ -98,12 +100,12 @@ static int attr_type(const struct nlattr *nla)
 }
 
 /*
- * attr_data —— 获取属性中数据区的起始指针
- * @nla: 指向属性的指针
- * 返回值: 指向数据区起始位置的 void 指针
+ * attr_data — get a pointer to the attribute's data region
+ * @nla: pointer to attribute
+ * Returns: void pointer to the start of the data region
  *
- * nlattr 结构在内存中的布局：[ nlattr 头 (4字节) | 实际数据 ]
- * 此函数跳过头部，返回数据区地址。
+ * nlattr memory layout: [ nlattr header (4 bytes) | payload ]
+ * This function skips the header and returns the payload address.
  */
 static void *attr_data(const struct nlattr *nla)
 {
@@ -111,11 +113,12 @@ static void *attr_data(const struct nlattr *nla)
 }
 
 /*
- * attr_len —— 获取属性中数据区的长度
- * @nla: 指向属性的指针
- * 返回值: 数据区字节数（不含头部）
+ * attr_len — get the length of the attribute's data region
+ * @nla: pointer to attribute
+ * Returns: payload size in bytes (excluding header)
  *
- * nla_len 是整个属性的总长度（含头），减去 NLA_HDRLEN 就是纯数据长度。
+ * nla_len is the total attribute length (including header);
+ * subtract NLA_HDRLEN to get the pure data length.
  */
 static int attr_len(const struct nlattr *nla)
 {
@@ -123,12 +126,12 @@ static int attr_len(const struct nlattr *nla)
 }
 
 /*
- * attr_copy_string —— 从 netlink 属性中安全地复制字符串
- * @dst:     目标缓冲区
- * @dst_len: 目标缓冲区大小
- * @nla:     源属性
+ * attr_copy_string — safely copy a string from a Netlink attribute
+ * @dst:     destination buffer
+ * @dst_len: destination buffer size
+ * @nla:     source attribute
  *
- * 自动处理截断和 null 结尾。如果目标缓冲区不够，截断并保证以 '\0' 结尾。
+ * Automatically handles truncation and null termination.
  */
 static void attr_copy_string(char *dst, size_t dst_len,
                              const struct nlattr *nla)
@@ -147,59 +150,57 @@ static void attr_copy_string(char *dst, size_t dst_len,
 }
 
 /* ================================================================
- * 第 2 部分：消息构造 —— addattr 系列函数（"拼积木"）
+ * Part 2: Message construction — addattr family
  * ================================================================
  *
- * 这些函数的共同模式：
- * 1. 计算新属性所需空间（头+数据+对齐）
- * 2. 检查缓冲区剩余空间
- * 3. 定位到消息尾部
- * 4. 写入属性头 + 数据
- * 5. 更新 nlmsg_len（消息总长度）
+ * Common pattern for these functions:
+ * 1. Compute required space for the new attribute (header + data + alignment)
+ * 2. Check remaining buffer space
+ * 3. Position at the message tail
+ * 4. Write attribute header + data
+ * 5. Update nlmsg_len (total message length)
  */
 
 /*
- * addattr —— 向 Netlink 消息尾部追加一个属性（底层函数）
- * @nlh:    消息头指针（构造中的消息）
- * @maxlen: 缓冲区最大容量
- * @type:   属性类型号（KDIAG_ATTR_XXX）
- * @data:   要写入的数据指针
- * @len:    数据长度（字节）
- * 返回值: 0=成功, -1=缓冲区不足
+ * addattr — append an attribute to the tail of a Netlink message (low-level)
+ * @nlh:    message header pointer (message under construction)
+ * @maxlen: buffer maximum capacity
+ * @type:   attribute type number (KDIAG_ATTR_XXX)
+ * @data:   pointer to data to write
+ * @len:    data length in bytes
+ * Returns: 0 on success, -1 if buffer insufficient
  *
- * 这是所有 addattr_xxx 变体的底层实现。
- * 每次调用相当于在消息尾巴上拼接一段 [nlattr头 | 数据]。
+ * This is the low-level implementation behind all addattr_xxx variants.
+ * Each call appends [nlattr header | data] to the tail of the message.
  */
 static int addattr(struct nlmsghdr *nlh, int maxlen, int type,
                    const void *data, int len)
 {
-	/* 算新属性总共需要多少字节（头 + 数据，各自 4 字节对齐） */
+	/* compute total bytes needed (header + data, each 4-byte aligned) */
 	int attr_total = NLA_HDRLEN + NLA_ALIGN(len);
 	struct nlattr *nla;
 
-	/* 检查缓冲区是否还有足够空间 */
+	/* check if buffer has enough remaining space */
 	if ((int)nlh->nlmsg_len + attr_total > maxlen)
 		return -1;
 
-	/* 定位到消息当前"尾巴" */
+	/* position at the current message tail */
 	nla = (struct nlattr *)((char *)nlh + NLMSG_ALIGN(nlh->nlmsg_len));
 
-	/* 写入属性头 */
+	/* write attribute header */
 	nla->nla_type = type;
 	nla->nla_len  = NLA_HDRLEN + len;
 
-	/* 把数据拷贝到属性头后面 */
+	/* copy data after the attribute header */
 	memcpy((char *)nla + NLA_HDRLEN, data, len);
 
-	/* 更新消息总长度（尾巴往后移） */
+	/* update total message length (tail moves forward) */
 	nlh->nlmsg_len = NLMSG_ALIGN(nlh->nlmsg_len) + attr_total;
 	return 0;
 }
 
 /*
- * addattr_u32 —— 追加一个 u32 类型的属性
- *
- * 用 addattr 包装，自动取 sizeof(v) 作为长度。
+ * addattr_u32 — append a u32 attribute
  */
 static int addattr_u32(struct nlmsghdr *nlh, int maxlen, int type, uint32_t v)
 {
@@ -207,7 +208,7 @@ static int addattr_u32(struct nlmsghdr *nlh, int maxlen, int type, uint32_t v)
 }
 
 /*
- * addattr_u64 —— 追加一个 u64 类型的属性
+ * addattr_u64 — append a u64 attribute
  */
 static int addattr_u64(struct nlmsghdr *nlh, int maxlen, int type, uint64_t v)
 {
@@ -215,10 +216,10 @@ static int addattr_u64(struct nlmsghdr *nlh, int maxlen, int type, uint64_t v)
 }
 
 /*
- * addattr_string —— 追加一个字符串类型的属性
- * @s: C 字符串（含结尾 '\0'，所以用 strlen(s)+1）
+ * addattr_string — append a string attribute
+ * @s: C string (includes trailing '\0', so strlen(s)+1)
  *
- * Netlink 字符串属性通常包含结尾的 '\0'。
+ * Netlink string attributes normally include the terminating '\0'.
  */
 static int addattr_string(struct nlmsghdr *nlh, int maxlen, int type,
                           const char *s)
@@ -227,13 +228,13 @@ static int addattr_string(struct nlmsghdr *nlh, int maxlen, int type,
 }
 
 /* ================================================================
- * 第 3 部分：工具函数 —— 事件类型的字符串互转
+ * Part 3: Utility — event kind string conversion
  * ================================================================ */
 
 /*
- * kdiag_kind_name —— 事件类型枚举 → 可读字符串
- * @kind: KDIAG_KIND_SYSCALL(1) 或 KDIAG_KIND_SCHED(2)
- * 返回值: "syscall" / "sched" / "unknown"
+ * kdiag_kind_name — event kind enum → human-readable string
+ * @kind: KDIAG_KIND_SYSCALL(1) or KDIAG_KIND_SCHED(2)
+ * Returns: "syscall" / "sched" / "unknown"
  */
 const char *kdiag_kind_name(uint32_t kind)
 {
@@ -248,13 +249,14 @@ const char *kdiag_kind_name(uint32_t kind)
 }
 
 /*
- * kdiag_parse_kind —— 字符串或数字 → 事件类型枚举
- * @text: 输入，"syscall"、"sched"、"1"、"2"
- * @kind: 输出参数
- * 返回值: 0=成功, <0=解析失败(-EINVAL)
+ * kdiag_parse_kind — string or number → event kind enum
+ * @text: input, "syscall", "sched", "1", or "2"
+ * @kind: output
+ * Returns: 0 on success, <0 on parse failure (-EINVAL)
  *
- * 解析策略：先尝试字符串匹配（"syscall"/"sched"），
- * 匹配不上再用 strtoul 解析数字，验证是否为合法枚举值。
+ * Strategy: try string match first ("syscall"/"sched"), then
+ * fall back to strtoul for numeric parsing, verifying the result
+ * is a valid enum value.
  */
 int kdiag_parse_kind(const char *text, uint32_t *kind)
 {
@@ -264,7 +266,7 @@ int kdiag_parse_kind(const char *text, uint32_t *kind)
 	if (!text || !kind)
 		return -EINVAL;
 
-	/* 先尝试字符串匹配 */
+	/* try string match first */
 	if (!strcmp(text, "syscall")) {
 		*kind = KDIAG_KIND_SYSCALL;
 		return 0;
@@ -274,7 +276,7 @@ int kdiag_parse_kind(const char *text, uint32_t *kind)
 		return 0;
 	}
 
-	/* 字符串匹配不上，尝试数字解析 */
+	/* fall back to numeric parse */
 	errno = 0;
 	value = strtoul(text, &end, 0);
 	if (errno || end == text || *end != '\0')
@@ -287,25 +289,26 @@ int kdiag_parse_kind(const char *text, uint32_t *kind)
 }
 
 /* ================================================================
- * 第 4 部分：消息发送 —— 构造并发送一条 Netlink 请求
+ * Part 4: Message send — construct and send a Netlink request
  * ================================================================ */
 
 /*
- * send_genl_cmd —— 构造一条 Netlink 消息并通过 socket 发送
- * @c:     客户端句柄（提供 fd 和 family_id）
- * @cmd:   命令号（KDIAG_CMD_XXX）
- * @flags: 额外的 nlmsg_flags（如 NLM_F_ACK）
- * @fill:  回调函数，负责填充消息内容（属性列表）。可为 NULL 表示无属性
- * @arg:   传给 fill 回调的参数（通常是事件指针或规则参数）
- * 返回值: 0=发送成功, <0=错误码
+ * send_genl_cmd — construct a Netlink message and send it via socket
+ * @c:     client handle (provides fd and family_id)
+ * @cmd:   command number (KDIAG_CMD_XXX)
+ * @flags: extra nlmsg_flags (e.g. NLM_F_ACK)
+ * @fill:  callback to fill message content (attributes). NULL means no attributes.
+ * @arg:   argument passed to fill callback (typically an event pointer or rule params)
+ * Returns: 0 = sent successfully, <0 = error
  *
- * 【三层信封构造过程】
- * 1. 清零 buf[]，在外层信封填 nlmsghdr（长度、类型、标志、序列号）
- * 2. 在外层信封后面填 genlmsghdr（命令号、版本号）
- * 3. 调用 fill 回调，由调用方往尾巴上拼接属性（addattr 拼积木）
- * 4. sendto() 整块发出
+ * Three-layer envelope construction:
+ * 1. Zero buf[], write nlmsghdr in the outer envelope (length, type, flags, seq)
+ * 2. Write genlmsghdr after the outer envelope (command, version)
+ * 3. Call fill callback so the caller appends attributes to the tail
+ * 4. Send the whole block via sendto()
  *
- * 这是所有"往外发"操作的统一入口。stat/emit-test/report 都走这里。
+ * This is the unified entry point for all "send" operations.
+ * stat/emit-test/report all go through here.
  */
 static int send_genl_cmd(struct kdiag_client *c, int cmd, int flags,
                          void (*fill)(struct nlmsghdr *, int, void *),
@@ -317,44 +320,45 @@ static int send_genl_cmd(struct kdiag_client *c, int cmd, int flags,
 	struct sockaddr_nl sa = { .nl_family = AF_NETLINK };
 	int ret;
 
-	/* ① 清零整块缓冲区 */
+	/* ① Zero the entire buffer */
 	memset(buf, 0, sizeof(buf));
 
-	/* ② 写入外层信封 (nlmsghdr) */
-	nlh->nlmsg_len   = NLMSG_LENGTH(GENL_HDRLEN);  /* 初始长度：只含头部 */
-	nlh->nlmsg_type  = c->family_id;                /* 目标协议族：kdiag */
-	nlh->nlmsg_flags = NLM_F_REQUEST | flags;       /* 请求标志 + 额外标志 */
-	nlh->nlmsg_seq   = ++c->seq;                    /* 递增序列号（用于匹配回复） */
+	/* ② Write outer envelope (nlmsghdr) */
+	nlh->nlmsg_len   = NLMSG_LENGTH(GENL_HDRLEN);  /* initial length: headers only */
+	nlh->nlmsg_type  = c->family_id;                /* target family: kdiag */
+	nlh->nlmsg_flags = NLM_F_REQUEST | flags;       /* request flags + extra */
+	nlh->nlmsg_seq   = ++c->seq;                    /* increment sequence number */
 
-	/* ③ 写入内层信封 (genlmsghdr)，紧跟在 nlmsghdr 后面 */
+	/* ③ Write inner envelope (genlmsghdr), immediately after nlmsghdr */
 	ghdr = (struct genlmsghdr *)NLMSG_DATA(nlh);
-	ghdr->cmd     = cmd;                    /* 命令号 */
-	ghdr->version = KDIAG_GENL_VERSION;     /* 协议版本 */
+	ghdr->cmd     = cmd;                    /* command number */
+	ghdr->version = KDIAG_GENL_VERSION;     /* protocol version */
 
-	/* ④ 调用方通过 fill 回调填入具体属性 */
+	/* ④ Caller fills in specific attributes via the fill callback */
 	if (fill)
 		fill(nlh, sizeof(buf), arg);
 
-	/* ⑤ 发送消息（nl_pid=0 表示发给内核） */
+	/* ⑤ Send the message (nl_pid=0 means send to kernel) */
 	ret = sendto(c->fd, nlh, nlh->nlmsg_len, 0,
 	             (struct sockaddr *)&sa, sizeof(sa));
 	return ret < 0 ? -errno : 0;
 }
 
 /* ================================================================
- * 第 5 部分：消息接收 —— 解析回复
+ * Part 5: Message receive — parse reply
  * ================================================================ */
 
 /*
- * recv_ack —— 接收内核的 ACK（确认）或错误回复
- * @fd: socket 文件描述符
- * 返回值: 0=ACK 成功, <0=错误码（负的 errno）
+ * recv_ack — receive a kernel ACK (or error) reply
+ * @fd: socket file descriptor
+ * Returns: 0 = ACK success, <0 = error (negative errno)
  *
- * NLMSG_ERROR 消息有两种含义：
- *   err->error == 0：ACK，操作成功
- *   err->error < 0： 真正的错误（比如 -EINVAL）
+ * NLMSG_ERROR messages have two meanings:
+ *   err->error == 0: ACK, operation succeeded
+ *   err->error < 0:  real error (e.g. -EINVAL)
  *
- * 类比：发挂号信后收到的"回执"——回执上可能写"已签收"（ACK）或"查无此人"（错误）。
+ * Analogy: the return receipt on registered mail — it may say
+ * "delivered" (ACK) or "no such recipient" (error).
  */
 static int recv_ack(int fd)
 {
@@ -364,13 +368,13 @@ static int recv_ack(int fd)
 	if (len < 0)
 		return -errno;
 
-	/* 遍历回复中可能包含的多条 Netlink 消息 */
+	/* walk through possibly multiple Netlink messages in the reply */
 	for (struct nlmsghdr *nlh = (struct nlmsghdr *)buf;
 	     NLMSG_OK(nlh, len);
 	     nlh = NLMSG_NEXT(nlh, len)) {
 		if (nlh->nlmsg_type == NLMSG_ERROR) {
 			struct nlmsgerr *err = (struct nlmsgerr *)NLMSG_DATA(nlh);
-			return err->error;  /* 0=ACK, 负数=真正的错误 */
+			return err->error;  /* 0 = ACK, negative = real error */
 		}
 	}
 
@@ -378,27 +382,28 @@ static int recv_ack(int fd)
 }
 
 /* ================================================================
- * 第 6 部分：多播组解析
+ * Part 6: Multicast group resolve
  * ================================================================ */
 
 /*
- * parse_mcast_groups —— 从 CTRL_ATTR_MCAST_GROUPS 属性中提取 "events" 多播组 ID
- * @groups:    指向多播组列表属性
- * @events_id: 输出参数，接收 "events" 组的数字 ID
+ * parse_mcast_groups — extract "events" multicast group ID from
+ *                      CTRL_ATTR_MCAST_GROUPS attribute
+ * @groups:    pointer to multicast group list attribute
+ * @events_id: output, receives numeric ID of the "events" group
  *
- * 【嵌套结构说明】
- * CTRL_ATTR_MCAST_GROUPS 是一个嵌套属性（NLA_F_NESTED），
- * 里面包含多个子属性，每个子属性代表一个多播组，
- * 每个子属性内部又包含 CTRL_ATTR_MCAST_GRP_NAME 和 CTRL_ATTR_MCAST_GRP_ID。
+ * Nested structure:
+ * CTRL_ATTR_MCAST_GROUPS is a nested attribute (NLA_F_NESTED)
+ * containing multiple child attributes, one per multicast group.
+ * Each child contains CTRL_ATTR_MCAST_GRP_NAME and CTRL_ATTR_MCAST_GRP_ID.
  *
- * 本函数遍历找到 name="events" 的组，取出它的数字 ID。
+ * This function finds the group with name="events" and extracts its numeric ID.
  */
 static void parse_mcast_groups(const struct nlattr *groups, int *events_id)
 {
 	int rem = attr_len(groups);
 	struct nlattr *grp;
 
-	/* 外层遍历：每个 grp 是一个多播组 */
+	/* outer loop: each grp is a multicast group */
 	for (grp = (struct nlattr *)attr_data(groups);
 	     NLA_OK(grp, rem);
 	     grp = NLA_NEXT(grp, rem)) {
@@ -407,7 +412,7 @@ static void parse_mcast_groups(const struct nlattr *groups, int *events_id)
 		char name[64] = {};
 		uint32_t id = 0;
 
-		/* 内层遍历：每个 ga 是组内的一个字段（名称或 ID） */
+		/* inner loop: each ga is a field within the group (name or ID) */
 		for (ga = (struct nlattr *)attr_data(grp);
 		     NLA_OK(ga, grem);
 		     ga = NLA_NEXT(ga, grem)) {
@@ -422,33 +427,33 @@ static void parse_mcast_groups(const struct nlattr *groups, int *events_id)
 			}
 		}
 
-		/* 找到名为 "events" 的组，记录它的 ID */
+		/* found the "events" group — record its ID */
 		if (!strcmp(name, KDIAG_MCGRP_EVENTS) && id)
 			*events_id = (int)id;
 	}
 }
 
 /* ================================================================
- * 第 7 部分：Family 解析 —— 查 "kdiag" 的数字 ID
+ * Part 7: Family resolve — look up "kdiag"'s numeric ID
  * ================================================================ */
 
 /*
- * resolve_family_info —— 通过 Generic Netlink 控制通道查询 "kdiag" 的信息
- * @c:      客户端句柄（输出参数: family_id, events_mcast_id）
- * @family: 协议族名称（"kdiag"）
- * 返回值: 0=找到, <0=未找到或通信失败
+ * resolve_family_info — query "kdiag" info via the Generic Netlink control channel
+ * @c:      client handle (output: family_id, events_mcast_id)
+ * @family: family name ("kdiag")
+ * Returns: 0 = found, <0 = not found or communication failure
  *
- * 【工作原理】
- * 1. 向 GENL_ID_CTRL（Netlink 控制通道）发送 CTRL_CMD_GETFAMILY 请求
- * 2. 请求属性中包含 CTRL_ATTR_FAMILY_NAME = "kdiag"
- * 3. 内核回复中包含：
- *    - CTRL_ATTR_FAMILY_ID:        "kdiag" 的数字 ID
- *    - CTRL_ATTR_MCAST_GROUPS:     多播组列表（嵌套属性）
- * 4. 解析回复，把 family_id 和 events_mcast_id 填入 c 结构体
+ * How it works:
+ * 1. Send CTRL_CMD_GETFAMILY request to GENL_ID_CTRL (Netlink control channel)
+ * 2. Request attribute contains CTRL_ATTR_FAMILY_NAME = "kdiag"
+ * 3. Kernel reply contains:
+ *    - CTRL_ATTR_FAMILY_ID:        numeric ID of "kdiag"
+ *    - CTRL_ATTR_MCAST_GROUPS:     multicast group list (nested)
+ * 4. Parse reply, fill c->family_id and c->events_mcast_id
  *
- * 【类比】
- * 你打电话到总机说"帮我查一下 kdiag 的分机号"，
- * 总机回复"kdiag 的分机号是 22，它有一个叫 events 的广播频道，频道号是 1"。
+ * Analogy: you call the switchboard and say "look up kdiag's extension";
+ * the switchboard replies "kdiag is extension 22, it has a broadcast
+ * channel called events, channel number 1".
  */
 static int resolve_family_info(struct kdiag_client *c, const char *family)
 {
@@ -460,31 +465,31 @@ static int resolve_family_info(struct kdiag_client *c, const char *family)
 
 	memset(buf, 0, sizeof(buf));
 
-	/* 构造查询请求 */
+	/* construct query request */
 	nlh->nlmsg_len   = NLMSG_LENGTH(GENL_HDRLEN);
-	nlh->nlmsg_type  = GENL_ID_CTRL;          /* 发给控制通道，不是 kdiag */
+	nlh->nlmsg_type  = GENL_ID_CTRL;          /* send to control channel, not kdiag */
 	nlh->nlmsg_flags = NLM_F_REQUEST;
 	nlh->nlmsg_seq   = ++c->seq;
 
 	ghdr = (struct genlmsghdr *)NLMSG_DATA(nlh);
-	ghdr->cmd     = CTRL_CMD_GETFAMILY;        /* "查询 family 信息" */
+	ghdr->cmd     = CTRL_CMD_GETFAMILY;        /* "query family info" */
 	ghdr->version = 1;
 
-	/* 告诉内核我们要查 "kdiag" 这个 family */
+	/* tell the kernel we want to look up the "kdiag" family */
 	addattr_string(nlh, sizeof(buf), CTRL_ATTR_FAMILY_NAME, family);
 
-	/* 发送查询 */
+	/* send query */
 	ret = sendto(c->fd, nlh, nlh->nlmsg_len, 0,
 	             (struct sockaddr *)&sa, sizeof(sa));
 	if (ret < 0)
 		return -errno;
 
-	/* 接收回复 */
+	/* receive reply */
 	len = recv(c->fd, buf, sizeof(buf), 0);
 	if (len < 0)
 		return -errno;
 
-	/* 解析回复 */
+	/* parse reply */
 	for (nlh = (struct nlmsghdr *)buf;
 	     NLMSG_OK(nlh, len);
 	     nlh = NLMSG_NEXT(nlh, len)) {
@@ -492,7 +497,7 @@ static int resolve_family_info(struct kdiag_client *c, const char *family)
 		struct nlattr *attr;
 
 		if (nlh->nlmsg_type == NLMSG_ERROR)
-			return -ENOENT;  /* family 不存在 */
+			return -ENOENT;  /* family doesn't exist */
 
 		ghdr   = (struct genlmsghdr *)NLMSG_DATA(nlh);
 		attr   = (struct nlattr *)((char *)ghdr + GENL_HDRLEN);
@@ -501,7 +506,7 @@ static int resolve_family_info(struct kdiag_client *c, const char *family)
 		for (; NLA_OK(attr, attrlen); attr = NLA_NEXT(attr, attrlen)) {
 			switch (attr_type(attr)) {
 			case CTRL_ATTR_FAMILY_ID:
-				/* 拿到 kdiag 的数字 ID */
+				/* got kdiag's numeric ID */
 				if (attr_len(attr) >= (int)sizeof(uint16_t)) {
 					uint16_t id;
 					memcpy(&id, attr_data(attr), sizeof(id));
@@ -509,7 +514,7 @@ static int resolve_family_info(struct kdiag_client *c, const char *family)
 				}
 				break;
 			case CTRL_ATTR_MCAST_GROUPS:
-				/* 解析多播组列表，找到 "events" 的 ID */
+				/* parse multicast group list, find "events" ID */
 				parse_mcast_groups(attr, &c->events_mcast_id);
 				break;
 			}
@@ -520,20 +525,20 @@ static int resolve_family_info(struct kdiag_client *c, const char *family)
 }
 
 /* ================================================================
- * 第 8 部分：客户端生命周期管理
+ * Part 8: Client lifecycle management
  * ================================================================ */
 
 /*
- * kdiag_client_open —— 打开与 kdiag.ko 的 Netlink 连接
- * @c: 客户端句柄（输出参数）
- * 返回值: 0=成功, <0=错误码
+ * kdiag_client_open — open a Netlink connection to kdiag.ko
+ * @c: client handle (output)
+ * Returns: 0 on success, <0 on error
  *
- * 【三步初始化】
- * 1. socket(AF_NETLINK, SOCK_RAW, NETLINK_GENERIC): 创建通向内核的"门"
- * 2. bind(): 给门贴上门牌号（让内核知道从哪个地址回复）
- * 3. resolve_family_info("kdiag"): 查 kdiag 的数字 ID 和多播组 ID
+ * Three-step initialisation:
+ * 1. socket(AF_NETLINK, SOCK_RAW, NETLINK_GENERIC): create door to kernel
+ * 2. bind(): attach a local address so the kernel knows where to reply
+ * 3. resolve_family_info("kdiag"): look up kdiag's numeric ID and multicast group ID
  *
- * 失败时会自动关闭已打开的资源。
+ * On failure, already-opened resources are automatically closed.
  */
 int kdiag_client_open(struct kdiag_client *c)
 {
@@ -543,12 +548,12 @@ int kdiag_client_open(struct kdiag_client *c)
 	memset(c, 0, sizeof(*c));
 	c->fd = -1;
 
-	/* ① 创建 Netlink socket —— 通向内核的"门" */
+	/* ① Create Netlink socket — the "door" to the kernel */
 	c->fd = socket(AF_NETLINK, SOCK_RAW, NETLINK_GENERIC);
 	if (c->fd < 0)
 		return -errno;
 
-	/* ② 绑定地址 —— 让内核知道"回复送到哪" */
+	/* ② Bind address — tell the kernel where to send replies */
 	if (bind(c->fd, (struct sockaddr *)&local, sizeof(local)) < 0) {
 		ret = -errno;
 		close(c->fd);
@@ -556,7 +561,7 @@ int kdiag_client_open(struct kdiag_client *c)
 		return ret;
 	}
 
-	/* ③ 查询 "kdiag" 的数字 ID 和多播组 ID */
+	/* ③ Query "kdiag" numeric ID and multicast group ID */
 	ret = resolve_family_info(c, KDIAG_GENL_NAME);
 	if (ret) {
 		close(c->fd);
@@ -568,10 +573,10 @@ int kdiag_client_open(struct kdiag_client *c)
 }
 
 /*
- * kdiag_client_close —— 关闭 Netlink 连接
- * @c: 客户端句柄
+ * kdiag_client_close — close a Netlink connection
+ * @c: client handle
  *
- * 安全关闭 socket，将 fd 置为 -1。可对已关闭的连接重复调用。
+ * Safely closes the socket and sets fd to -1.  Idempotent.
  */
 void kdiag_client_close(struct kdiag_client *c)
 {
@@ -582,19 +587,20 @@ void kdiag_client_close(struct kdiag_client *c)
 }
 
 /* ================================================================
- * 第 9 部分：多播组订阅
+ * Part 9: Multicast group subscription
  * ================================================================ */
 
 /*
- * kdiag_client_join_events —— 加入 "events" 多播组
- * @c: 客户端句柄
- * 返回值: 0=成功, <0=错误码
+ * kdiag_client_join_events — join the "events" multicast group
+ * @c: client handle
+ * Returns: 0 on success, <0 on error
  *
- * 调用 setsockopt(NETLINK_ADD_MEMBERSHIP) 后，
- * 进程的 recv() 就能收到 kdiag.ko 多播出来的事件消息。
+ * After calling setsockopt(NETLINK_ADD_MEMBERSHIP), the process's
+ * recv() will receive events multicast by kdiag.ko.
  *
- * 只有 kdiagd（守护进程）需要这个——它要持续监听事件流。
- * kdiagctl 不需要（它只发 stat 查询，走的是单播回复）。
+ * Only kdiagd (the daemon) needs this — it must continuously listen
+ * to the event stream.  kdiagctl doesn't (it only sends stat queries
+ * and gets unicast replies).
  */
 int kdiag_client_join_events(struct kdiag_client *c)
 {
@@ -611,17 +617,17 @@ int kdiag_client_join_events(struct kdiag_client *c)
 }
 
 /* ================================================================
- * 第 10 部分：事件上报
+ * Part 10: Event reporting
  * ================================================================ */
 
 /*
- * fill_event_report —— send_genl_cmd 的 fill 回调：填充事件属性
- * @nlh:    消息头
- * @maxlen: 缓冲区大小
- * @arg:    指向 kdiag_user_event 结构体的指针
+ * fill_event_report — fill callback for send_genl_cmd: populate event attributes
+ * @nlh:    message header
+ * @maxlen: buffer size
+ * @arg:    pointer to kdiag_user_event struct
  *
- * 将 kdiag_user_event 的各个字段逐一 addattr 到消息中。
- * 注意：所有字段都传，内核侧 kdiag_cmd_event_report() 会按需提取。
+ * Adds each field of kdiag_user_event to the message one-by-one via addattr.
+ * All fields are sent; kernel-side kdiag_cmd_event_report() extracts as needed.
  */
 static void fill_event_report(struct nlmsghdr *nlh, int maxlen, void *arg)
 {
@@ -636,19 +642,20 @@ static void fill_event_report(struct nlmsghdr *nlh, int maxlen, void *arg)
 }
 
 /*
- * kdiag_event_report —— 向内核上报一条事件
- * @c:        客户端句柄
- * @event:    要上报的事件
- * @wait_ack: 是否等待 ACK（1=等, 0=不等）
- * 返回值: 0=成功, <0=错误码
+ * kdiag_event_report — report an event to the kernel
+ * @c:        client handle
+ * @event:    event to report
+ * @wait_ack: whether to wait for ACK (1=wait, 0=fire-and-forget)
+ * Returns: 0 on success, <0 on error
  *
- * 【性能设计】
- * wait_ack=0：sendto() 后立即返回，不阻塞等回复。
- * 这是 bpf_loader 的高性能模式——每秒可能有成千上万的事件，
- * 逐个等 ACK 会严重拖慢采集。
+ * Performance design:
+ * wait_ack=0: returns immediately after sendto(), no blocking for reply.
+ * This is bpf_loader's high-performance mode — there may be tens of
+ * thousands of events per second, and waiting for ACK on each one would
+ * severely slow down collection.
  *
- * wait_ack=1：阻塞等待内核 ACK 后再返回。
- * kdiagctl emit-test 用这个模式——测试命令不需要高吞吐。
+ * wait_ack=1: blocks until kernel ACK.
+ * kdiagctl emit-test uses this mode — test commands don't need high throughput.
  */
 int kdiag_event_report(struct kdiag_client *c,
                        const struct kdiag_user_event *event,
@@ -659,24 +666,24 @@ int kdiag_event_report(struct kdiag_client *c,
 	if (!c || !event)
 		return -EINVAL;
 
-	/* 发送 KDIAG_CMD_EVENT_REPORT 消息 */
+	/* send KDIAG_CMD_EVENT_REPORT message */
 	ret = send_genl_cmd(c, KDIAG_CMD_EVENT_REPORT,
 	                    wait_ack ? NLM_F_ACK : 0,
 	                    fill_event_report, (void *)event);
 	if (ret || !wait_ack)
 		return ret;
 
-	/* 如果需要 ACK，阻塞等待 */
+	/* if ACK requested, block waiting for it */
 	return recv_ack(c->fd);
 }
 
 /*
- * kdiag_emit_test_cli —— 发送一条测试事件（始终等待 ACK）
- * @c:     客户端句柄
- * @event: 测试事件
- * 返回值: 0=成功, <0=错误码
+ * kdiag_emit_test_cli — send a test event (always wait for ACK)
+ * @c:     client handle
+ * @event: test event
+ * Returns: 0 on success, <0 on error
  *
- * 对 kdiag_event_report(c, event, 1) 的简单包装。
+ * Thin wrapper around kdiag_event_report(c, event, 1).
  */
 int kdiag_emit_test_cli(struct kdiag_client *c,
                         const struct kdiag_user_event *event)
@@ -685,17 +692,18 @@ int kdiag_emit_test_cli(struct kdiag_client *c,
 }
 
 /* ================================================================
- * 第 11 部分：事件接收与解析
+ * Part 11: Event receive and parse
  * ================================================================ */
 
 /*
- * parse_event_attrs —— 从 Netlink 消息中解析出事件属性
- * @nlh:   收到的消息
- * @event: 输出参数，解析结果写入此处
- * 返回值: 1=成功解析（含必填字段）, 0=缺少必填字段
+ * parse_event_attrs — parse event attributes from a Netlink message
+ * @nlh:   received message
+ * @event: output, parsed result written here
+ * Returns: 1 = successfully parsed (required fields present), 0 = missing required fields
  *
- * 跳过两层信封，遍历属性列表，按 nla_type 匹配提取各字段。
- * 这是发送时 fill_event_report() 的逆操作（拆积木）。
+ * Skips two envelope layers, walks the attribute list, extracts each
+ * field by matching nla_type.  This is the inverse of fill_event_report()
+ * (disassembly vs. assembly).
  */
 static int parse_event_attrs(struct nlmsghdr *nlh,
                              struct kdiag_user_event *event)
@@ -707,7 +715,7 @@ static int parse_event_attrs(struct nlmsghdr *nlh,
 
 	memset(event, 0, sizeof(*event));
 
-	/* 遍历所有属性，按类型号匹配提取 */
+	/* walk all attributes, extract by type number */
 	for (; NLA_OK(attr, attrlen); attr = NLA_NEXT(attr, attrlen)) {
 		switch (attr_type(attr)) {
 		case KDIAG_ATTR_PID:
@@ -740,24 +748,24 @@ static int parse_event_attrs(struct nlmsghdr *nlh,
 		}
 	}
 
-	/* 必须有 kind 和 value_ns 才算一条有效事件 */
+	/* both kind and value_ns must be present for a valid event */
 	return have_kind && have_value ? 1 : 0;
 }
 
 /*
- * kdiag_recv_event —— 接收一条多播事件
- * @c:     客户端句柄（必须已加入多播组）
- * @event: 输出参数
- * 返回值: >0=成功解析事件, 0=无有效事件, <0=错误码
+ * kdiag_recv_event — receive a multicast event
+ * @c:     client handle (must have joined the multicast group)
+ * @event: output
+ * Returns: >0 = event successfully parsed, 0 = no valid event, <0 = error
  *
- * 【处理流程】
- * 1. recv() 阻塞等待消息
- * 2. 遍历消息链表（可能一次收到多条）
- * 3. 跳过 NLMSG_ERROR
- * 4. 匹配 cmd == KDIAG_CMD_EVENT_EMIT 的消息
- * 5. 调用 parse_event_attrs 解析属性
+ * Flow:
+ * 1. recv() blocks waiting for a message
+ * 2. Walk the message chain (may receive multiple at once)
+ * 3. Skip NLMSG_ERROR
+ * 4. Match messages with cmd == KDIAG_CMD_EVENT_EMIT
+ * 5. Call parse_event_attrs to extract attributes
  *
- * kdiagd 的主循环就是反复调用这个函数。
+ * kdiagd's main loop calls this function repeatedly.
  */
 int kdiag_recv_event(struct kdiag_client *c, struct kdiag_user_event *event)
 {
@@ -779,7 +787,7 @@ int kdiag_recv_event(struct kdiag_client *c, struct kdiag_user_event *event)
 		}
 
 		gh = (struct genlmsghdr *)NLMSG_DATA(nlh);
-		/* 只处理多播事件推送消息 */
+		/* only process multicast event push messages */
 		if (gh->cmd != KDIAG_CMD_EVENT_EMIT)
 			continue;
 
@@ -790,21 +798,21 @@ int kdiag_recv_event(struct kdiag_client *c, struct kdiag_user_event *event)
 }
 
 /* ================================================================
- * 第 12 部分：stat 命令实现
+ * Part 12: stat command implementation
  * ================================================================ */
 
 /*
- * kdiag_stat_get_cli —— 查询桥接计数器并打印
- * @c: 客户端句柄
- * 返回值: 0=成功, <0=错误码
+ * kdiag_stat_get_cli — query bridge counters and print them
+ * @c: client handle
+ * Returns: 0 on success, <0 on error
  *
- * 【处理流程】
- * 1. send_genl_cmd(KDIAG_CMD_STAT_GET) —— 发送查询，无 fill 回调
- * 2. recv() —— 接收回复
- * 3. 解析回复中的 EVENT_COUNT / DROP_COUNT / MESSAGE 属性
- * 4. printf 打印结果
+ * Flow:
+ * 1. send_genl_cmd(KDIAG_CMD_STAT_GET) — send query (no fill callback)
+ * 2. recv() — receive reply
+ * 3. Parse EVENT_COUNT / DROP_COUNT / MESSAGE attributes from reply
+ * 4. printf the result
  *
- * 对应命令行：kdiagctl stat
+ * Corresponds to: kdiagctl stat
  */
 int kdiag_stat_get_cli(struct kdiag_client *c)
 {
@@ -813,17 +821,17 @@ int kdiag_stat_get_cli(struct kdiag_client *c)
 	char message[KDIAG_MSG_LEN] = {};
 	int ret, len;
 
-	/* ① 发送查询命令（不需要任何属性） */
+	/* ① Send query command (no attributes needed) */
 	ret = send_genl_cmd(c, KDIAG_CMD_STAT_GET, 0, NULL, NULL);
 	if (ret)
 		return ret;
 
-	/* ② 接收回复 */
+	/* ② Receive reply */
 	len = recv(c->fd, buf, sizeof(buf), 0);
 	if (len < 0)
 		return -errno;
 
-	/* ③ 解析回复中的属性 */
+	/* ③ Parse attributes from reply */
 	for (struct nlmsghdr *nlh = (struct nlmsghdr *)buf;
 	     NLMSG_OK(nlh, len);
 	     nlh = NLMSG_NEXT(nlh, len)) {
@@ -857,7 +865,7 @@ int kdiag_stat_get_cli(struct kdiag_client *c)
 		}
 	}
 
-	/* ④ 打印结果 */
+	/* ④ Print result */
 	printf("message=%s events=%llu drops=%llu\n", message,
 	       (unsigned long long)events, (unsigned long long)drops);
 	return 0;

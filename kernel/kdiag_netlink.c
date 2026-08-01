@@ -1,27 +1,28 @@
 // SPDX-License-Identifier: GPL-2.0
 /*
- * kdiag_netlink.c —— Netlink 协议族注册与命令处理
- * ===============================================
+ * kdiag_netlink.c — Netlink family registration and command handling
+ * ==================================================================
  *
- * 【本文件职责】
- * 1. 定义 "kdiag" 协议族及其注册/注销
- * 2. 定义属性校验策略 (nla_policy)
- * 3. 实现两个命令处理函数：
- *    - kdiag_cmd_event_report(): 接收用户态事件 → 校验 → 多播转发
- *    - kdiag_cmd_stat_get():     查询桥接计数器 → 单播回复
+ * This file is responsible for:
+ * 1. Defining the "kdiag" protocol family and its register/unregister
+ * 2. Defining the attribute validation policy (nla_policy)
+ * 3. Implementing two command handlers:
+ *    - kdiag_cmd_event_report(): receive user event → validate → multicast
+ *    - kdiag_cmd_stat_get():     query bridge counters → unicast reply
  *
- * 【工作原理】
- * 内核不为 Netlink 消息做"监听"，而是做"回调注册"：
- *   用户态 sendto() 发送消息
- *     → 内核 Netlink 子系统读取 nlmsg_type（family_id）
- *     → 查找对应 genl_family（kdiag_genl_family）
- *     → 遍历 ops 表（kdiag_ops[]），匹配 cmd
- *     → 用 policy（kdiag_policy）自动校验属性格式
- *     → 调用 .doit 回调函数
+ * How it works:
+ * The kernel does not "listen" for Netlink messages — it uses "callback
+ * registration":
+ *   user-space sendto() sends a message
+ *     → kernel Netlink subsystem reads nlmsg_type (family_id)
+ *     → finds the matching genl_family (kdiag_genl_family)
+ *     → walks ops table (kdiag_ops[]), matches cmd
+ *     → auto-validates attributes with policy (kdiag_policy)
+ *     → calls the .doit callback
  *
- * 类比：公司总机系统 —— 你拨总机号 (NETLINK_GENERIC)，
- * 说找 "kdiag" (family name)，总机查表找到分机注册表，
- * 根据你拨的命令号 (cmd) 转到对应处理人 (.doit 函数)。
+ * Analogy: a corporate PBX — you dial the main number (NETLINK_GENERIC),
+ * ask for "kdiag" (family name), the PBX looks up the extension registry,
+ * and routes by command number (cmd) to the right handler (.doit).
  */
 
 #include <linux/errno.h>
@@ -29,103 +30,104 @@
 #include <net/genetlink.h>
 #include "kdiag.h"
 
-/* ---- 全局变量：协议族结构体 ---- */
+/* ---- Global: family struct ---- */
 /*
- * kdiag_genl_family 是模块的"身份证"。
- * 声明于此（定义在文件末尾），在 kdiag_netlink_init() 中注册到内核。
+ * kdiag_genl_family is the module's "identity card".
+ * Declared here (defined at end of file), registered in kdiag_netlink_init().
  *
- * kdiag_event.c 和 kdiag_agent.c 通过 extern 引用它。
+ * kdiag_event.c and kdiag_agent.c reference it via extern.
  */
 struct genl_family kdiag_genl_family;
 
-/* ---- 属性校验策略 ---- */
+/* ---- Attribute validation policy ---- */
 /*
- * kdiag_policy —— netlink 属性校验规则表
- * =======================================
- * 内核 Netlink 子系统在调用 .doit 回调之前，会用这张表自动校验
- * 用户态发来的属性格式。类型不对的直接拒绝（省去每个 handler 自己写校验）。
+ * kdiag_policy — Netlink attribute validation rule table
+ * ======================================================
+ * Before calling .doit, the kernel Netlink subsystem uses this table
+ * to auto-validate attribute formats from user-space.  Malformed types
+ * are rejected immediately (saving each handler from writing its own checks).
  *
- * 注意：KDIAG_ATTR_EVENT_COUNT 和 KDIAG_ATTR_DROP_COUNT 不在此表中，
- * 因为它们只出现在内核→用户态的回复中，不会由用户发来。
+ * Note: KDIAG_ATTR_EVENT_COUNT and KDIAG_ATTR_DROP_COUNT are NOT in this
+ * table because they only appear in kernel→user replies, never from users.
  */
 static const struct nla_policy kdiag_policy[KDIAG_ATTR_MAX + 1] = {
-	[KDIAG_ATTR_PID]      = { .type = NLA_U32 },                          /* PID：32 位无符号整数 */
-	[KDIAG_ATTR_KIND]     = { .type = NLA_U32 },                          /* 事件类型：32 位无符号整数 */
-	[KDIAG_ATTR_VALUE_NS] = { .type = NLA_U64 },                          /* 延迟值：64 位无符号整数 */
-	[KDIAG_ATTR_COMM]     = { .type = NLA_NUL_STRING, .len = KDIAG_COMM_LEN }, /* 进程名：定长字符串 */
-	[KDIAG_ATTR_MESSAGE]  = { .type = NLA_NUL_STRING, .len = KDIAG_MSG_LEN },  /* 描述信息：定长字符串 */
-	[KDIAG_ATTR_LOST]     = { .type = NLA_U64 },                          /* 丢失计数：64 位无符号整数 */
+	[KDIAG_ATTR_PID]      = { .type = NLA_U32 },                          /* PID: 32-bit uint */
+	[KDIAG_ATTR_KIND]     = { .type = NLA_U32 },                          /* kind: 32-bit uint */
+	[KDIAG_ATTR_VALUE_NS] = { .type = NLA_U64 },                          /* latency: 64-bit uint */
+	[KDIAG_ATTR_COMM]     = { .type = NLA_NUL_STRING, .len = KDIAG_COMM_LEN }, /* comm: fixed-length string */
+	[KDIAG_ATTR_MESSAGE]  = { .type = NLA_NUL_STRING, .len = KDIAG_MSG_LEN },  /* message: fixed-length string */
+	[KDIAG_ATTR_LOST]     = { .type = NLA_U64 },                          /* lost: 64-bit uint */
 };
 
-/* ---- 多播组定义 ---- */
+/* ---- Multicast group definition ---- */
 /*
- * kdiag_mcgrps —— 本协议族提供的多播组列表
- * =========================================
- * 目前只有一个 "events" 组。用户态通过：
- * 1. 查询 family 信息拿到多播组 ID
- * 2. setsockopt(NETLINK_ADD_MEMBERSHIP) 加入该组
- * 3. 之后 recv() 就能收到该组的广播消息
+ * kdiag_mcgrps — multicast groups provided by this family
+ * =======================================================
+ * Currently only one "events" group.  User-space:
+ * 1. Queries family info to get the multicast group ID
+ * 2. setsockopt(NETLINK_ADD_MEMBERSHIP) to join
+ * 3. recv() then receives broadcasts for that group
  */
 static struct genl_multicast_group kdiag_mcgrps[] = {
-	{ .name = KDIAG_MCGRP_EVENTS },  /* "events" 多播组 */
+	{ .name = KDIAG_MCGRP_EVENTS },  /* "events" multicast group */
 };
 
-/* ---- 辅助函数 ---- */
+/* ---- Helper ---- */
 
 /*
- * kdiag_kind_valid —— 校验事件类型是否合法
- * @kind: 用户态传入的事件类型值
- * 返回值: true=合法, false=非法
+ * kdiag_kind_valid — validate event kind
+ * @kind: event kind value from user-space
+ * Returns: true if valid, false otherwise
  *
- * 目前只接受 syscall(1) 和 sched(2) 两种类型。
+ * Currently only accepts syscall(1) and sched(2).
  */
 static bool kdiag_kind_valid(u32 kind)
 {
 	return kind == KDIAG_KIND_SYSCALL || kind == KDIAG_KIND_SCHED;
 }
 
-/* ---- 命令处理函数 ---- */
+/* ---- Command handlers ---- */
 
 /*
- * kdiag_cmd_event_report —— 处理 KDIAG_CMD_EVENT_REPORT 命令
- * @skb:  内核网络缓冲区，包含用户态发来的原始消息
- * @info: 内核 Netlink 框架解析后的结构化信息（属性列表等）
- * 返回值: 0=成功, <0=错误码
+ * kdiag_cmd_event_report — handle KDIAG_CMD_EVENT_REPORT
+ * @skb:  kernel socket buffer with the raw message from user-space
+ * @info: structured information parsed by the Netlink framework
+ * Returns: 0 on success, <0 on error
  *
- * 【处理流程】
- * 1. 校验必填属性 (KIND, VALUE_NS) 是否存在
- * 2. 校验 kind 值是否合法
- * 3. 提取各个属性（必填的直接读，可选用 if 判断是否存在）
- * 4. 调用 kdiag_event_emit() 多播给所有订阅者
+ * Flow:
+ * 1. Validate required attributes (KIND, VALUE_NS) are present
+ * 2. Validate kind value
+ * 3. Extract each attribute (required ones read directly, optional via if)
+ * 4. Call kdiag_event_emit() to multicast to all subscribers
  *
- * 【设计要点】
- * 本函数只做校验和提取——不判断规则、不匹配阈值。
- * 那些逻辑全部在用户态 kdiagd 中完成。这是简化架构的核心设计。
+ * Design note: this function only validates and extracts — it does NOT
+ * evaluate rules or match thresholds.  That logic lives entirely in the
+ * user-space kdiagd.  This is the core simplification of the architecture.
  */
 static int kdiag_cmd_event_report(struct sk_buff *skb, struct genl_info *info)
 {
 	struct kdiag_event event = {};
 
-	/* ① 校验必填属性：KIND 和 VALUE_NS 缺一不可 */
+	/* ① Validate required attributes: KIND and VALUE_NS */
 	if (!info->attrs[KDIAG_ATTR_KIND] ||
 	    !info->attrs[KDIAG_ATTR_VALUE_NS])
 		return -EINVAL;
 
-	/* ② 提取并校验事件类型 */
+	/* ② Extract and validate event kind */
 	event.kind = nla_get_u32(info->attrs[KDIAG_ATTR_KIND]);
 	if (!kdiag_kind_valid(event.kind))
 		return -EINVAL;
 
-	/* ③ 提取各属性 */
+	/* ③ Extract each attribute */
 	event.value_ns = nla_get_u64(info->attrs[KDIAG_ATTR_VALUE_NS]);
 
-	/* 可选属性：如果用户态没传，保持 0 即可 */
+	/* optional attributes — leave at 0 if not sent */
 	if (info->attrs[KDIAG_ATTR_PID])
 		event.pid = nla_get_u32(info->attrs[KDIAG_ATTR_PID]);
 	if (info->attrs[KDIAG_ATTR_LOST])
 		event.lost = nla_get_u64(info->attrs[KDIAG_ATTR_LOST]);
 
-	/* 字符串属性：提供默认值 */
+	/* string attributes — provide defaults */
 	if (info->attrs[KDIAG_ATTR_COMM])
 		strscpy(event.comm, nla_data(info->attrs[KDIAG_ATTR_COMM]),
 		        sizeof(event.comm));
@@ -140,25 +142,24 @@ static int kdiag_cmd_event_report(struct sk_buff *skb, struct genl_info *info)
 		          "pid=%u kind=%u value_ns=%llu", event.pid, event.kind,
 		          (unsigned long long)event.value_ns);
 
-	/* ④ 多播发出 */
+	/* ④ Multicast */
 	return kdiag_event_emit(&event);
 }
 
 /*
- * kdiag_cmd_stat_get —— 处理 KDIAG_CMD_STAT_GET 命令
- * @skb:  内核网络缓冲区
- * @info: 内核 Netlink 框架解析后的结构化信息
- * 返回值: 0=成功, <0=错误码
+ * kdiag_cmd_stat_get — handle KDIAG_CMD_STAT_GET
+ * @skb:  kernel socket buffer
+ * @info: structured information parsed by the Netlink framework
+ * Returns: 0 on success, <0 on error
  *
- * 【处理流程】
- * 1. 读取原子计数器快照 (event_count, drop_count)
- * 2. 用 genlmsg_new() 创建一条新的 Netlink 回复消息
- * 3. 填入 EVENT_COUNT、DROP_COUNT、MESSAGE 三个属性
- * 4. 调用 genlmsg_reply() 单播回复给调用者
+ * Flow:
+ * 1. Snapshot atomic counters (event_count, drop_count)
+ * 2. Create a new Netlink reply message via genlmsg_new()
+ * 3. Fill EVENT_COUNT, DROP_COUNT, and MESSAGE attributes
+ * 4. Send unicast reply via genlmsg_reply()
  *
- * 【区别于 EVENT_REPORT】
- * STAT_GET 用 genlmsg_reply()（单播：谁问回复谁），
- * 而 EVENT_REPORT 最终走 genlmsg_multicast()（多播：所有订阅者都收到）。
+ * Unlike EVENT_REPORT (which uses genlmsg_multicast), STAT_GET uses
+ * genlmsg_reply() — unicast: only the requester gets the reply.
  */
 static int kdiag_cmd_stat_get(struct sk_buff *skb, struct genl_info *info)
 {
@@ -166,99 +167,99 @@ static int kdiag_cmd_stat_get(struct sk_buff *skb, struct genl_info *info)
 	void *hdr;
 	u64 events = 0, drops = 0;
 
-	/* ① 读取原子计数器快照 */
+	/* ① Snapshot atomic counters */
 	kdiag_stats_snapshot(&events, &drops);
 
-	/* ② 创建一条新的 Netlink 回复消息 */
+	/* ② Create a new Netlink reply message */
 	reply = genlmsg_new(NLMSG_DEFAULT_SIZE, GFP_KERNEL);
 	if (!reply)
-		return -ENOMEM;  /* 内存不足 */
+		return -ENOMEM;
 
-	/* ③ 写入回复消息的头部（自动关联到原始请求） */
+	/* ③ Write reply message header (auto-linked to original request) */
 	hdr = genlmsg_put_reply(reply, info, &kdiag_genl_family, 0,
 	                        KDIAG_CMD_STAT_GET);
 	if (!hdr) {
 		nlmsg_free(reply);
-		return -EMSGSIZE;  /* 消息空间不足 */
+		return -EMSGSIZE;
 	}
 
-	/* ④ 填入属性：事件计数、丢弃计数、存活消息 */
+	/* ④ Fill attributes: event count, drop count, liveness message */
 	if (nla_put_u64_64bit(reply, KDIAG_ATTR_EVENT_COUNT, events,
 	                      KDIAG_ATTR_UNSPEC) ||
 	    nla_put_u64_64bit(reply, KDIAG_ATTR_DROP_COUNT, drops,
 	                      KDIAG_ATTR_UNSPEC) ||
 	    nla_put_string(reply, KDIAG_ATTR_MESSAGE, "kdiag bridge alive")) {
-		/* 某个属性填充失败（消息空间不够），回滚并释放 */
+		/* attribute fill failed (not enough space) — roll back and free */
 		genlmsg_cancel(reply, hdr);
 		nlmsg_free(reply);
 		return -EMSGSIZE;
 	}
 
-	/* ⑤ 封好消息，单播回复 */
+	/* ⑤ Seal the message and unicast reply */
 	genlmsg_end(reply, hdr);
 	return genlmsg_reply(reply, info);
 }
 
-/* ---- 命令操作表 ---- */
+/* ---- Command ops table ---- */
 /*
- * kdiag_ops —— "命令号 → 回调函数"映射表
- * ========================================
- * 内核收到一条 Netlink 消息后，遍历此表，找到匹配的 .cmd，
- * 用 .policy 校验属性，然后调用 .doit 函数。
+ * kdiag_ops — "cmd number → callback" mapping table
+ * =================================================
+ * When the kernel receives a Netlink message it walks this table,
+ * matches .cmd, validates attributes with .policy, then calls .doit.
  *
- * flags = GENL_ADMIN_PERM 表示该命令需要 root 权限。
- * STAT_GET 没有设置此标志 —— 普通用户也能查询计数器。
+ * flags = GENL_ADMIN_PERM means the command requires root.
+ * STAT_GET has no such flag — normal users can query counters too.
  */
 static const struct genl_ops kdiag_ops[] = {
 	{
-		.cmd    = KDIAG_CMD_EVENT_REPORT,    /* 命令号 = 1 */
-		.flags  = GENL_ADMIN_PERM,            /* 需要 root 权限 */
-		.policy = kdiag_policy,               /* 属性校验规则（自动校验） */
-		.doit   = kdiag_cmd_event_report,     /* → 回调函数：接收事件并多播 */
+		.cmd    = KDIAG_CMD_EVENT_REPORT,    /* cmd = 1 */
+		.flags  = GENL_ADMIN_PERM,            /* requires root */
+		.policy = kdiag_policy,               /* auto-validate attributes */
+		.doit   = kdiag_cmd_event_report,     /* → receive event & multicast */
 	},
 	{
-		.cmd    = KDIAG_CMD_STAT_GET,          /* 命令号 = 2 */
-		.policy = kdiag_policy,               /* 同样的属性校验规则 */
-		.doit   = kdiag_cmd_stat_get,         /* → 回调函数：查询计数器并单播回复 */
-		/* 注意：没有 .flags → 不需要 root 权限 */
+		.cmd    = KDIAG_CMD_STAT_GET,          /* cmd = 2 */
+		.policy = kdiag_policy,               /* same validation rules */
+		.doit   = kdiag_cmd_stat_get,         /* → query counters & unicast reply */
+		/* no .flags → root not required */
 	},
 };
 
-/* ---- 协议族注册结构体 ---- */
+/* ---- Family registration struct ---- */
 /*
- * kdiag_genl_family —— "kdiag" 协议族的注册信息
- * ==============================================
- * .name:     协议族名称，用户态 resolve_family_id("kdiag") 查的就是这个
- * .ops:      指向命令处理表
- * .mcgrps:   指向多播组表
- * .maxattr:  最大属性号（便于内核分配数组）
- * .module:   所属模块（THIS_MODULE），用于模块引用计数
+ * kdiag_genl_family — "kdiag" family registration info
+ * ====================================================
+ * .name:     family name; user-space resolve_family_id("kdiag") looks this up
+ * .ops:      command handler table
+ * .mcgrps:   multicast group table
+ * .maxattr:  highest attribute number (for kernel array allocation)
+ * .module:   owning module (THIS_MODULE), for module refcounting
  *
- * 这张"分机注册表"在 kdiag_netlink_init() 中提交给内核。
+ * This "extension registry" is submitted to the kernel in kdiag_netlink_init().
  */
 struct genl_family kdiag_genl_family = {
-	.name      = KDIAG_GENL_NAME,          /* "kdiag" —— 协议族名 */
-	.version   = KDIAG_GENL_VERSION,       /* 协议版本号 */
-	.maxattr   = KDIAG_ATTR_MAX,           /* 最大属性号 */
-	.module    = THIS_MODULE,              /* 所属模块 */
-	.ops       = kdiag_ops,                /* 命令处理表指针 */
-	.n_ops     = ARRAY_SIZE(kdiag_ops),    /* 命令数量 */
-	.mcgrps    = kdiag_mcgrps,             /* 多播组表指针 */
-	.n_mcgrps  = ARRAY_SIZE(kdiag_mcgrps), /* 多播组数量 */
+	.name      = KDIAG_GENL_NAME,          /* "kdiag" — family name */
+	.version   = KDIAG_GENL_VERSION,       /* protocol version */
+	.maxattr   = KDIAG_ATTR_MAX,           /* highest attribute number */
+	.module    = THIS_MODULE,              /* owning module */
+	.ops       = kdiag_ops,                /* command handler table */
+	.n_ops     = ARRAY_SIZE(kdiag_ops),    /* command count */
+	.mcgrps    = kdiag_mcgrps,             /* multicast group table */
+	.n_mcgrps  = ARRAY_SIZE(kdiag_mcgrps), /* multicast group count */
 };
 
-/* ---- 公开接口函数 ---- */
+/* ---- Public interface ---- */
 
 /*
- * kdiag_netlink_init —— 注册 "kdiag" 协议族到内核 Netlink 子系统
- * ================================================================
- * 由 kdiag_agent.c 的 kdiag_init() 在模块加载时调用。
+ * kdiag_netlink_init — register the "kdiag" family with kernel Netlink
+ * ====================================================================
+ * Called by kdiag_init() at module load.
  *
- * 调用 genl_register_family() 后，内核 Netlink 子系统就知道：
- * 任何发往 "kdiag" 的通用 Netlink 消息，都由 kdiag_genl_family
- * 中注册的回调函数处理。
+ * After genl_register_family() returns, the kernel Netlink subsystem
+ * knows that any Generic Netlink message addressed to "kdiag" should
+ * be handled by the callbacks registered in kdiag_genl_family.
  *
- * 返回值: 0=注册成功, <0=注册失败（如名称冲突）
+ * Returns: 0 on success, <0 on failure (e.g. name conflict)
  */
 int kdiag_netlink_init(void)
 {
@@ -266,11 +267,12 @@ int kdiag_netlink_init(void)
 }
 
 /*
- * kdiag_netlink_exit —— 从内核 Netlink 子系统注销 "kdiag" 协议族
- * =================================================================
- * 由 kdiag_agent.c 的 kdiag_exit() 在模块卸载时调用。
+ * kdiag_netlink_exit — unregister the "kdiag" family
+ * ==================================================
+ * Called by kdiag_exit() at module unload.
  *
- * 调用后，新的消息不再被路由到本模块，但已注册的资源会安全释放。
+ * After this call, new messages are no longer routed to this module,
+ * but registered resources are safely released.
  */
 void kdiag_netlink_exit(void)
 {

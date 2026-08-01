@@ -1,43 +1,43 @@
 # SPDX-License-Identifier: GPL-2.0
 # ============================================================
-# 根 Makefile —— 顶层构建入口
+# Root Makefile — top-level build entry
 # ============================================================
 #
-# 构建目标:
-#   make          — 编译所有组件（用户态 + 内核模块 + BPF）
-#   make user     — 仅编译用户态程序（kdiagctl, kdiagd）
-#   make kernel   — 仅编译内核模块（kdiag.ko）
-#   make bpf      — 仅编译 BPF 程序和 bpf_loader
-#   make check    — 检查开发环境是否就绪
-#   make test     — 运行小型集成测试
-#   make clean    — 清理所有编译产物
+# Build targets:
+#   make          — build all components (user-space + kernel module + BPF)
+#   make user     — build user-space programs only (kdiagctl, kdiagd)
+#   make kernel   — build kernel module only (kdiag.ko)
+#   make bpf      — build BPF programs and bpf_loader only
+#   make check    — check dev environment readiness
+#   make test     — run small integration test
+#   make clean    — clean all build artifacts
 
 .PHONY: all user kernel bpf check test clean
 
-# ---- 默认构建目标: 全部编译 ----
+# ---- Default target: build everything ----
 all: user kernel bpf
 
-# 用户态程序（kdiagctl, kdiagd）
+# user-space programs (kdiagctl, kdiagd)
 user:
 	$(MAKE) -C user
 
-# 内核模块（kdiag.ko）
+# kernel module (kdiag.ko)
 kernel:
 	$(MAKE) -C kernel
 
-# BPF 程序 + bpf_loader
+# BPF programs + bpf_loader
 bpf:
 	$(MAKE) -C user bpf
 
-# 环境检查
+# environment check
 check:
 	bash ./scripts/check-env.sh
 
-# 小型集成测试
+# small integration test
 test:
 	bash ./scripts/mini-test.sh
 
-# ---- 清理 ----
+# ---- Clean ----
 clean:
 	$(MAKE) -C user clean
-	$(MAKE) -C kernel clean || true  # 内核模块可能尚未编译，忽略错误
+	$(MAKE) -C kernel clean || true  # kernel module may not be compiled yet; ignore errors
