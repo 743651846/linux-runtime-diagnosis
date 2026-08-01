@@ -1,0 +1,21 @@
+{
+  "log_path": "kdiag-events.jsonl",
+  "rules": [
+    {
+      "name": "slow-syscall",
+      "kind": "syscall",
+      "pid": 0,
+      "threshold_ns": 5000000,
+      "threshold_count": 1,
+      "window_ms": 1000
+    },
+    {
+      "name": "sched-burst",
+      "kind": "sched",
+      "pid": 0,
+      "threshold_ns": 1000000,
+      "threshold_count": 3,
+      "window_ms": 1000
+    }
+  ]
+}
